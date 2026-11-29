@@ -1,0 +1,1227 @@
+const { app, BrowserWindow, ipcMain, dialog, shell, nativeImage, Notification, Tray, Menu, clipboard, powerMonitor } = require('electron');
+const { spawn } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { marked } = require('marked');
+const hljs = require('highlight.js');
+const {
+  DEFAULT_MODELS,
+  findAgyBinary,
+  getAgyVersion,
+  fetchQuotaStatus,
+  getCliDiagnostics,
+  listModels,
+  discoverSkills,
+  getGitStatus,
+  getGitDiff,
+  gitPull,
+  gitCommitAll,
+  gitDiscardFile,
+  listConversationArtifacts,
+  readFilePreview,
+  runQuickShell,
+  searchWorkspaceFiles,
+  listWorkspaceDirectory,
+  searchConversationsFullText,
+  scanCliConversations,
+  loadCliTranscript,
+  getOrchestrationState,
+  getWorkerTranscript,
+  steerOrchestration,
+  AgyRunner
+} = require('./agy-bridge');
+const { StorageManager } = require('./storage');
+const { MobileBridgeServer } = require('./mobile-bridge');
+const { SideChatManager } = require('./side-chat');
+
+let mainWindow = null;
+let tray = null;
+let isQuitting = false;
+let trayHintShown = false;
+const runner = new AgyRunner();
+const storage = new StorageManager();
+let mobileBridge = null;
+let sideChatManager = null;
+let cachedModels = null;
+let cachedAgyVersion = '';
+let metadataRefreshInFlight = null;
+let activeDesktopConvId = '';
+
+// Prevent duplicate desktop windows from accumulating and fighting over port 3789 / mobile IPC
+const allowMultiInstance = process.env.AG_ALLOW_MULTI_INSTANCE === '1';
+const gotSingleInstanceLock = allowMultiInstance ? true : app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else if (!allowMultiInstance) {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sanitizeHref(href) {
+  const raw = String(href || '').trim();
+  if (!raw) return '#';
+  if (/^(https?:|mailto:|file:|#)/i.test(raw)) return raw;
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(raw)) return raw;
+  return '#';
+}
+
+const ALERT_META = {
+  NOTE: { cls: 'note', title: '说明', icon: 'ℹ' },
+  TIP: { cls: 'tip', title: '提示', icon: '💡' },
+  IMPORTANT: { cls: 'important', title: '重要', icon: '✦' },
+  WARNING: { cls: 'warning', title: '注意', icon: '⚠' },
+  CAUTION: { cls: 'caution', title: '警告', icon: '⛔' }
+};
+
+// Configure marked with highlight.js, GFM Alerts, scrollable tables, and strict HTML sanitization
+const defaultRenderer = new marked.Renderer();
+const renderer = new marked.Renderer();
+
+renderer.html = function ({ text }) {
+  return escapeHtml(text || '');
+};
+
+renderer.blockquote = function (token) {
+  const body = this.parser.parse(token.tokens || []);
+  const alertMatch = body.match(/^\s*<p>\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:<br\s*\/?>|\s*)([\s\S]*)/i);
+  if (alertMatch) {
+    const kind = alertMatch[1].toUpperCase();
+    const meta = ALERT_META[kind] || ALERT_META.NOTE;
+    const cleanedBody = `<p>${alertMatch[2]}`.replace(/^<p>\s*<\/p>/, '');
+    return `<div class="md-alert md-alert-${meta.cls}">
+      <div class="md-alert-title"><span class="md-alert-icon">${meta.icon}</span><span>${meta.title}</span></div>
+      <div class="md-alert-body">${cleanedBody}</div>
+    </div>`;
+  }
+  return `<blockquote>${body}</blockquote>\n`;
+};
+
+renderer.table = function (token) {
+  const html = defaultRenderer.table.call(this, token);
+  return `<div class="table-wrap">${html}</div>`;
+};
+
+renderer.code = function ({ text, lang }) {
+  const language = lang && hljs.getLanguage(lang) ? lang : null;
+  let highlighted;
+  try {
+    highlighted = language
+      ? hljs.highlight(text, { language }).value
+      : hljs.highlightAuto(text).value;
+  } catch {
+    highlighted = escapeHtml(text);
+  }
+  const displayLang = escapeHtml(lang || 'text');
+  const lineCount = String(text || '').split(/\r?\n/).length;
+  const encoded = Buffer.from(text || '', 'utf8').toString('base64');
+  return `<div class="code-block">
+    <div class="code-header">
+      <div class="code-header-left">
+        <span class="code-lang">${displayLang}</span>
+        <span class="code-lines">${lineCount} 行</span>
+      </div>
+      <div class="code-header-actions">
+        <button class="code-action-btn wrap-code-btn" title="切换自动换行">换行</button>
+        <button class="code-action-btn copy-code-btn" data-code-b64="${encoded}" title="复制代码">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span>复制</span>
+        </button>
+      </div>
+    </div>
+    <pre><code class="hljs ${language ? `language-${escapeHtml(language)}` : ''}">${highlighted}</code></pre>
+  </div>`;
+};
+
+renderer.link = function ({ href, title, tokens }) {
+  const text = this.parser.parseInline(tokens);
+  const safeHref = escapeHtml(sanitizeHref(href));
+  const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
+  return `<a href="${safeHref}"${titleAttr} class="md-link" target="_blank" rel="noopener noreferrer">${text}</a>`;
+};
+
+marked.setOptions({
+  renderer,
+  gfm: true,
+  breaks: true
+});
+
+function buildConversationList() {
+  const merged = new Map();
+  const hidden = storage.getHiddenCliIds();
+  const sideCliIds = storage.getSideChatCliIds();
+  const settings = storage.getSettings();
+
+  const cliConvs = scanCliConversations(80, '', { excludeIds: sideCliIds });
+  for (const c of cliConvs) {
+    if (hidden.has(c.id) || sideCliIds.has(c.id)) continue;
+    merged.set(c.id, c);
+  }
+
+  for (const [id, meta] of Object.entries(storage.getAllConversationMeta())) {
+    if (sideCliIds.has(id) || (meta.conversationId && sideCliIds.has(meta.conversationId))) continue;
+    const existing = merged.get(id) || (meta.conversationId ? merged.get(meta.conversationId) : null);
+    if (existing && meta.conversationId && meta.conversationId !== id) {
+      merged.delete(meta.conversationId);
+    }
+    merged.set(id, {
+      id,
+      conversationId: meta.conversationId || (existing ? existing.conversationId : null),
+      title: meta.title || (existing ? existing.title : '新对话'),
+      source: meta.source || 'desktop',
+      model: meta.model || (existing ? existing.model : settings.model),
+      cwd: meta.cwd || (existing ? existing.cwd : '') || settings.cwd,
+      addDirs: Array.isArray(meta.addDirs) ? meta.addDirs : [],
+      pinned: Boolean(meta.pinned),
+      updatedAt: Math.max(meta.updatedAt || 0, existing ? existing.updatedAt : 0) || Date.now(),
+      createdAt: meta.createdAt || (existing ? existing.createdAt : Date.now()),
+      messageCount: Math.max(meta.messageCount || 0, existing ? existing.messageCount : 0)
+    });
+  }
+
+  const list = Array.from(merged.values());
+  list.sort((a, b) => {
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+    return (b.updatedAt || 0) - (a.updatedAt || 0);
+  });
+  return list;
+}
+
+function normalizeFileUrlToPath(url) {
+  let raw = decodeURIComponent(url.replace(/^file:\/\//i, '').replace(/#.*$/, ''));
+  if (process.platform === 'win32') {
+    if (/^\/[a-zA-Z]:/.test(raw)) raw = raw.slice(1);
+    raw = raw.replace(/\//g, '\\');
+  }
+  return raw;
+}
+
+function openTerminalInDir(dirPath, agyResumeId = null, customAgyPath = '') {
+  const target = dirPath && fs.existsSync(dirPath) ? dirPath : os.homedir();
+  const agyBin = findAgyBinary(customAgyPath);
+  const resumeSafeId = agyResumeId && /^[0-9a-f-]+$/i.test(agyResumeId) ? agyResumeId : null;
+
+  if (process.platform === 'win32') {
+    const psCmd = resumeSafeId
+      ? `Set-Location -LiteralPath '${target.replace(/'/g, "''")}'; & '${agyBin.replace(/'/g, "''")}' -r ${resumeSafeId}`
+      : `Set-Location -LiteralPath '${target.replace(/'/g, "''")}'`;
+
+    const wtArgs = resumeSafeId
+      ? ['-d', target, 'powershell.exe', '-NoExit', '-Command', psCmd]
+      : ['-d', target];
+
+    const wt = spawn('wt.exe', wtArgs, { detached: true, stdio: 'ignore', windowsHide: false });
+    wt.on('error', () => {
+      spawn('cmd.exe', ['/c', 'start', '""', 'powershell.exe', '-NoExit', '-Command', psCmd], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+      }).unref();
+    });
+    wt.unref();
+  } else if (process.platform === 'darwin') {
+    spawn('open', ['-a', 'Terminal', target], { detached: true, stdio: 'ignore' }).unref();
+  } else {
+    spawn('x-terminal-emulator', ['--working-directory', target], { detached: true, stdio: 'ignore' }).unref();
+  }
+}
+
+function showAndFocusMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow(false);
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function refreshTrayMenu() {
+  if (!tray) return;
+  const st = mobileBridge ? mobileBridge.getStatus() : null;
+  const bridgeLabel = st?.running
+    ? `手机桥接：运行中 (:${st.port} · ${st.clientCount || 0} 台在线)`
+    : '手机桥接：未启动';
+  const tunnelRunning = st?.tunnel?.state === 'running';
+  const tunnelReconnecting = st?.tunnel?.state === 'reconnecting';
+  const menu = Menu.buildFromTemplate([
+    { label: '显示 Antigravity 窗口', click: () => showAndFocusMainWindow() },
+    { type: 'separator' },
+    { label: bridgeLabel, enabled: false },
+    {
+      label: '复制手机配对链接',
+      enabled: Boolean(st?.pairUrl),
+      click: () => {
+        if (st?.pairUrl) clipboard.writeText(st.pairUrl);
+      }
+    },
+    {
+      label: tunnelRunning ? '关闭公网隧道' : tunnelReconnecting ? '停止公网隧道重连' : '开启公网隧道',
+      enabled: Boolean(mobileBridge),
+      click: () => {
+        if (!mobileBridge) return;
+        if (tunnelRunning || tunnelReconnecting) mobileBridge.stopTunnel(true, true);
+        else mobileBridge.startTunnel().catch(() => {});
+      }
+    },
+    { type: 'separator' },
+    {
+      label: '彻底退出 Antigravity',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      }
+    }
+  ]);
+  tray.setToolTip(st?.running ? `Antigravity Desktop (手机桥接 :${st.port})` : 'Antigravity Desktop');
+  tray.setContextMenu(menu);
+}
+
+function ensureSystemTray() {
+  if (tray || process.env.AG_NO_TRAY === '1') return;
+  try {
+    const iconPath = path.join(__dirname, 'assets', 'icon.png');
+    let icon = fs.existsSync(iconPath) ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+    if (!icon.isEmpty()) icon = icon.resize({ width: 20, height: 20 });
+    tray = new Tray(icon);
+    tray.on('click', () => showAndFocusMainWindow());
+    tray.on('double-click', () => showAndFocusMainWindow());
+    refreshTrayMenu();
+  } catch {
+    tray = null;
+  }
+}
+
+function createWindow(startHidden = false) {
+  const bounds = storage.getWindowBounds();
+  const settings = storage.getSettings();
+  const iconPath = path.join(__dirname, 'assets', 'icon.png');
+  const winIcon = fs.existsSync(iconPath) ? nativeImage.createFromPath(iconPath) : undefined;
+
+  mainWindow = new BrowserWindow({
+    width: Math.max(960, bounds.width || 1320),
+    height: Math.max(640, bounds.height || 860),
+    minWidth: 840,
+    minHeight: 580,
+    show: !startHidden,
+    frame: false,
+    backgroundColor: settings.theme === 'light' ? '#f8fafc' : '#0b0e14',
+    title: 'Antigravity Desktop',
+    icon: winIcon,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+
+  mainWindow.on('maximize', () => {
+    mainWindow?.webContents.send('window:state', { maximized: true });
+  });
+  mainWindow.on('unmaximize', () => {
+    mainWindow?.webContents.send('window:state', { maximized: false });
+  });
+
+  mainWindow.on('resize', () => {
+    if (!mainWindow || mainWindow.isMaximized() || mainWindow.isMinimized()) return;
+    const b = mainWindow.getBounds();
+    storage.setWindowBounds({ width: b.width, height: b.height });
+  });
+
+  mainWindow.on('close', (e) => {
+    const curSettings = storage.getSettings();
+    if (!isQuitting && !allowMultiInstance && tray && curSettings.minimizeToTray !== false) {
+      e.preventDefault();
+      mainWindow.hide();
+      if (!trayHintShown && Notification.isSupported()) {
+        trayHintShown = true;
+        try {
+          new Notification({
+            title: 'Antigravity 已最小化到托盘',
+            body: '手机远程桥接服务保持运行中，右键托盘图标可彻底退出。'
+          }).show();
+        } catch {}
+      }
+      return;
+    }
+  });
+
+  mainWindow.on('closed', () => {
+    runner.stopAll();
+    mainWindow = null;
+  });
+}
+
+// Window controls
+ipcMain.handle('window:minimize', () => mainWindow?.minimize());
+ipcMain.handle('window:maximize', () => {
+  if (!mainWindow) return false;
+  if (mainWindow.isMaximized()) {
+    mainWindow.unmaximize();
+    return false;
+  }
+  mainWindow.maximize();
+  return true;
+});
+ipcMain.handle('window:close', () => mainWindow?.close());
+ipcMain.handle('window:is-maximized', () => Boolean(mainWindow?.isMaximized()));
+
+function getDesktopAllowedPreviewRoots(convId = '') {
+  const settings = storage.getSettings();
+  const roots = [
+    settings.cwd,
+    storage.imagesDir,
+    storage.uploadsDir,
+    path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain')
+  ];
+  const addConv = (c) => {
+    if (!c || typeof c !== 'object') return;
+    if (c.cwd) roots.push(c.cwd);
+    if (Array.isArray(c.addDirs)) {
+      for (const d of c.addDirs) roots.push(d);
+    }
+  };
+  const targetIds = [convId, activeDesktopConvId].filter((x, i, a) => x && a.indexOf(x) === i);
+  for (const cid of targetIds) {
+    const live = mobileBridge?._findLiveRun(cid);
+    if (live?.conv) {
+      addConv(live.conv);
+    } else {
+      const meta = storage.getConversationMeta(cid);
+      if (meta) addConv(meta);
+      else {
+        try {
+          const saved = storage.loadConversationFile(cid);
+          if (saved) addConv(saved);
+        } catch {}
+      }
+    }
+  }
+  if (mobileBridge?.liveRuns) {
+    for (const ctx of mobileBridge.liveRuns.values()) {
+      addConv(ctx.conv);
+    }
+  }
+  return roots.filter((r) => typeof r === 'string' && r.trim());
+}
+
+function getDesktopDenyPreviewRoots() {
+  return [
+    storage.stateFile,
+    storage.convsDir,
+    path.join(os.homedir(), '.ssh'),
+    path.join(os.homedir(), '.gnupg'),
+    path.join(os.homedir(), '.aws'),
+    path.join(os.homedir(), '.kube')
+  ];
+}
+
+function refreshCliMetadataAsync(customAgyPath) {
+  if (metadataRefreshInFlight) return metadataRefreshInFlight;
+  metadataRefreshInFlight = (async () => {
+    try {
+      const [freshModels, freshVersion] = await Promise.all([
+        listModels(customAgyPath).catch(() => null),
+        getAgyVersion(customAgyPath).catch(() => '')
+      ]);
+      let changed = false;
+      if (Array.isArray(freshModels) && freshModels.length > 0) {
+        const prevKey = JSON.stringify(cachedModels || DEFAULT_MODELS);
+        const nextKey = JSON.stringify(freshModels);
+        if (!cachedModels || prevKey !== nextKey) {
+          changed = true;
+        }
+        cachedModels = freshModels;
+        if (mobileBridge) {
+          mobileBridge._cachedModels = freshModels;
+        }
+      }
+      if (freshVersion && freshVersion !== cachedAgyVersion) {
+        cachedAgyVersion = freshVersion;
+        if (mobileBridge && !mobileBridge._cachedVersion) {
+          mobileBridge._cachedVersion = freshVersion;
+        }
+        changed = true;
+      }
+      if (changed && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('models:updated', {
+          models: cachedModels || DEFAULT_MODELS.map((m) => ({ ...m })),
+          agyVersion: cachedAgyVersion || ''
+        });
+      }
+    } finally {
+      metadataRefreshInFlight = null;
+    }
+  })();
+  return metadataRefreshInFlight;
+}
+
+// App initialization & settings (non-blocking: returns cached/fallback models immediately)
+ipcMain.handle('app:init', () => {
+  const settings = storage.getSettings();
+  const agyPath = findAgyBinary(settings.customAgyPath);
+  const models =
+    (Array.isArray(cachedModels) && cachedModels.length > 0 && cachedModels) ||
+    (Array.isArray(mobileBridge?._cachedModels) && mobileBridge._cachedModels.length > 0 && mobileBridge._cachedModels) ||
+    DEFAULT_MODELS.map((m) => ({ ...m }));
+  const agyVersion = cachedAgyVersion || mobileBridge?._cachedVersion || '';
+  const conversations = buildConversationList();
+  const promptTemplates = storage.getPromptTemplates();
+  const skills = discoverSkills(settings.cwd, promptTemplates);
+
+  // Trigger non-blocking background refresh; pushes models:updated when CLI returns
+  refreshCliMetadataAsync(settings.customAgyPath).catch(() => {});
+
+  return {
+    settings,
+    agyPath,
+    agyVersion,
+    models,
+    skills,
+    promptTemplates,
+    conversations,
+    promptHistory: storage.getPromptHistory(),
+    homeDir: os.homedir(),
+    isMaximized: Boolean(mainWindow?.isMaximized()),
+    mobileBridge: mobileBridge
+      ? {
+          running: mobileBridge.running,
+          enabled: settings.remoteEnabled !== false,
+          clientCount: mobileBridge.wsClients.size
+        }
+      : { running: false, enabled: false, clientCount: 0 }
+  };
+});
+
+ipcMain.handle('settings:save', (_e, newSettings) => {
+  const next = storage.updateSettings(newSettings || {});
+  if (newSettings && Object.prototype.hasOwnProperty.call(newSettings, 'launchAtLogin')) {
+    try {
+      app.setLoginItemSettings({
+        openAtLogin: Boolean(next.launchAtLogin),
+        path: process.execPath,
+        args: [app.getAppPath(), '--hidden']
+      });
+    } catch {}
+  }
+  if (mobileBridge && mobileBridge.running) {
+    const { remoteToken, remoteTunnelToken, ...safeSettings } = next;
+    mobileBridge.broadcastWs({ event: 'settings:updated', settings: safeSettings });
+  }
+  refreshTrayMenu();
+  return next;
+});
+
+ipcMain.handle('models:list', async () => {
+  const settings = storage.getSettings();
+  const models = await listModels(settings.customAgyPath);
+  if (Array.isArray(models) && models.length > 0) {
+    cachedModels = models;
+    if (mobileBridge) mobileBridge._cachedModels = models;
+  }
+  return models;
+});
+
+ipcMain.handle('skills:list', (_e, cwd) => {
+  return discoverSkills(cwd || storage.getSettings().cwd, storage.getPromptTemplates());
+});
+
+ipcMain.handle('templates:list', () => {
+  return storage.getPromptTemplates();
+});
+
+ipcMain.handle('templates:save', (_e, templates) => {
+  const saved = storage.savePromptTemplates(templates);
+  if (mobileBridge && mobileBridge.running) {
+    mobileBridge.broadcastWs({ event: 'templates:updated', templates: saved });
+  }
+  return saved;
+});
+
+ipcMain.handle('cli:diagnostics', async (_e, cwd) => {
+  const settings = storage.getSettings();
+  return await getCliDiagnostics(settings.customAgyPath, cwd || settings.cwd);
+});
+
+ipcMain.handle('quota:get', async () => {
+  const settings = storage.getSettings();
+  return await fetchQuotaStatus(settings.customAgyPath);
+});
+
+// Git & Artifacts & File Preview for Workbench Inspector
+ipcMain.handle('git:status', async (_e, cwd) => {
+  return await getGitStatus(cwd || storage.getSettings().cwd);
+});
+
+ipcMain.handle('git:diff', async (_e, { cwd, file }) => {
+  return await getGitDiff(cwd || storage.getSettings().cwd, file);
+});
+
+ipcMain.handle('git:pull', async (_e, cwd) => {
+  return await gitPull(cwd || storage.getSettings().cwd);
+});
+
+ipcMain.handle('git:commit', async (_e, { cwd, message, files }) => {
+  return await gitCommitAll(cwd || storage.getSettings().cwd, message, files);
+});
+
+ipcMain.handle('git:discard', async (_e, { cwd, file }) => {
+  return await gitDiscardFile(cwd || storage.getSettings().cwd, file);
+});
+
+ipcMain.handle('artifacts:list', (_e, conversationId) => {
+  return listConversationArtifacts(conversationId);
+});
+
+ipcMain.handle('orchestration:state', (_e, payload) => {
+  const { conversationId, messages, isRunning } = payload || {};
+  if (conversationId) activeDesktopConvId = conversationId;
+  const state = getOrchestrationState(conversationId || '', Array.isArray(messages) ? messages : []);
+  if (isRunning && state && Array.isArray(state.members)) {
+    const coord = state.members.find((m) => m.role === 'coordinator');
+    if (coord && coord.status === 'waiting') {
+      coord.status = 'working';
+      state.summary.working += 1;
+      state.summary.waiting = Math.max(0, state.summary.waiting - 1);
+    }
+  }
+  if (state?.active && state.swarmId && mobileBridge) {
+    mobileBridge._watchSwarmDir(conversationId || state.swarmId, state.swarmId);
+  }
+  return state;
+});
+
+ipcMain.handle('orchestration:worker', (_e, workerConvId) => {
+  return getWorkerTranscript(workerConvId);
+});
+
+ipcMain.handle('orchestration:steer', (_e, payload) => {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const targetConvId = String(p.convId || p.conversationId || activeDesktopConvId || '').trim();
+  const live = mobileBridge ? mobileBridge._findLiveRun(targetConvId) : null;
+  const conv = live?.conv || (targetConvId ? getConversationFull(targetConvId) : null);
+  const cliConvId = String(p.conversationId || conv?.conversationId || targetConvId || '').trim();
+  const action = String(p.action || 'post').trim().toLowerCase();
+  const target = String(p.target || p.member || '').trim();
+  const message = String(p.message || p.prompt || p.text || '').trim();
+  const workerConvId = String(p.workerConvId || '').trim();
+
+  let stoppedRun = false;
+  if (action === 'stop') {
+    const workerLive = workerConvId && mobileBridge ? mobileBridge._findLiveRun(workerConvId) : null;
+    if (workerLive) {
+      stoppedRun = runner.stopRun(workerLive.runId);
+    } else if ((!target || target.replace(/^@+/, '').toLowerCase() === 'coordinator') && live) {
+      stoppedRun = runner.stopRun(live.runId);
+    }
+  }
+
+  const steerRes = steerOrchestration({
+    conversationId: cliConvId,
+    action,
+    target,
+    message
+  });
+  if (!steerRes.ok && !stoppedRun) {
+    return steerRes;
+  }
+
+  const orchestration = getOrchestrationState(cliConvId, conv?.messages || []);
+  if (live && orchestration && Array.isArray(orchestration.members)) {
+    const coord = orchestration.members.find((m) => m.role === 'coordinator');
+    if (coord && coord.status === 'waiting') {
+      coord.status = 'working';
+      orchestration.summary.working += 1;
+      orchestration.summary.waiting = Math.max(0, orchestration.summary.waiting - 1);
+    }
+  }
+  if (mobileBridge) {
+    if (orchestration?.active && orchestration.swarmId) {
+      mobileBridge._watchSwarmDir(targetConvId || orchestration.swarmId, orchestration.swarmId);
+    }
+    mobileBridge.broadcastWs({
+      event: 'orchestration:updated',
+      convId: targetConvId,
+      swarmId: orchestration?.swarmId || steerRes.swarmId || '',
+      orchestration
+    });
+  }
+  return {
+    ok: true,
+    action,
+    target: steerRes.target || target.replace(/^@+/, ''),
+    seq: steerRes.seq || 0,
+    text: steerRes.text || '',
+    stoppedRun,
+    orchestration
+  };
+});
+
+const EXT_TO_HLJS_LANG = {
+  '.js': 'javascript', '.mjs': 'javascript', '.cjs': 'javascript', '.jsx': 'javascript',
+  '.ts': 'typescript', '.tsx': 'typescript',
+  '.py': 'python', '.go': 'go', '.rs': 'rust', '.java': 'java', '.cs': 'csharp',
+  '.cpp': 'cpp', '.cc': 'cpp', '.c': 'c', '.h': 'cpp', '.hpp': 'cpp',
+  '.json': 'json', '.yaml': 'yaml', '.yml': 'yaml', '.toml': 'ini', '.ini': 'ini',
+  '.html': 'xml', '.htm': 'xml', '.xml': 'xml', '.svg': 'xml',
+  '.css': 'css', '.scss': 'scss', '.less': 'less',
+  '.sh': 'bash', '.bash': 'bash', '.ps1': 'powershell', '.bat': 'dos', '.cmd': 'dos',
+  '.sql': 'sql', '.md': 'markdown'
+};
+
+function highlightCodeLines(content, ext) {
+  const lang = EXT_TO_HLJS_LANG[String(ext || '').toLowerCase()] || null;
+  const lines = String(content || '').split(/\r?\n/);
+  // Highlight per line safely (fast, guarantees line-aligned spans for line-number gutter & range highlight)
+  return lines.map((line) => {
+    if (!line) return '';
+    try {
+      if (lang && hljs.getLanguage(lang)) {
+        return hljs.highlight(line, { language: lang, ignoreIllegals: true }).value;
+      }
+    } catch {}
+    return escapeHtml(line);
+  });
+}
+
+ipcMain.handle('file:preview', (_e, payload) => {
+  const filePath = typeof payload === 'string' ? payload : (payload?.filePath || payload?.path || '');
+  const convId = typeof payload === 'object' && payload ? (payload.convId || '') : '';
+  const res = readFilePreview(filePath, {
+    allowedRoots: getDesktopAllowedPreviewRoots(convId),
+    denyRoots: getDesktopDenyPreviewRoots()
+  });
+  if (res && res.ok && !res.isImage && !res.isMarkdown && typeof res.content === 'string') {
+    res.highlightedLines = highlightCodeLines(res.content, res.ext);
+  }
+  return res;
+});
+
+// Workspace helpers
+ipcMain.handle('workspace:validate-dir', (_e, dirPath) => {
+  if (!dirPath || typeof dirPath !== 'string') return { ok: false };
+  const resolved = path.resolve(dirPath.trim());
+  try {
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      return { ok: true, path: resolved };
+    }
+  } catch {}
+  return { ok: false };
+});
+
+ipcMain.handle('workspace:search-files', (_e, { cwd, query }) => {
+  return searchWorkspaceFiles(cwd || storage.getSettings().cwd, query || '', 30);
+});
+
+ipcMain.handle('workspace:listDir', (_e, payload) => {
+  const opts = payload && typeof payload === 'object' ? payload : { relDir: payload };
+  const targetCwd = opts.cwd || storage.getSettings().cwd;
+  const relDir = opts.relDir ?? opts.dir ?? '';
+  const limit = Math.max(1, Math.min(500, Number(opts.limit) || 200));
+  return listWorkspaceDirectory(targetCwd, relDir, limit);
+});
+
+ipcMain.handle('shell:exec', async (_e, payload) => {
+  const opts = payload && typeof payload === 'object' ? payload : { command: payload };
+  const settings = storage.getSettings();
+  const targetCwd = opts.cwd && fs.existsSync(opts.cwd) ? path.resolve(opts.cwd) : (settings.cwd && fs.existsSync(settings.cwd) ? settings.cwd : os.homedir());
+  return await runQuickShell({
+    command: opts.command,
+    cwd: targetCwd,
+    timeoutMs: opts.timeoutMs
+  });
+});
+
+ipcMain.handle('workspace:open-in-explorer', async (_e, dirPath) => {
+  const target = dirPath && fs.existsSync(dirPath) ? dirPath : storage.getSettings().cwd;
+  if (target && fs.existsSync(target)) {
+    await shell.openPath(target);
+    return true;
+  }
+  return false;
+});
+
+ipcMain.handle('workspace:open-in-terminal', (_e, dirPath) => {
+  openTerminalInDir(dirPath || storage.getSettings().cwd);
+  return true;
+});
+
+ipcMain.handle('workspace:resume-in-terminal', (_e, { cwd, conversationId }) => {
+  const settings = storage.getSettings();
+  openTerminalInDir(cwd || settings.cwd, conversationId, settings.customAgyPath);
+  return true;
+});
+
+// Conversations
+function getConversationFull(id) {
+  const settings = storage.getSettings();
+  const meta = storage.getConversationMeta(id);
+  const saved = storage.loadConversationFile(id);
+  const convId = saved?.conversationId || meta?.conversationId || id;
+
+  const cliData = convId && /^[0-9a-f-]{20,}$/i.test(convId) ? loadCliTranscript(convId) : null;
+
+  if (saved && Array.isArray(saved.messages) && saved.messages.length > 0) {
+    const cliIsNewer =
+      cliData &&
+      cliData.messages.length > saved.messages.length &&
+      cliData.mtimeMs > (saved.updatedAt || 0) + 2000;
+    if (cliIsNewer) {
+      return {
+        ...saved,
+        ...(meta || {}),
+        conversationId: convId,
+        messages: cliData.messages,
+        updatedAt: Math.max(saved.updatedAt || 0, cliData.mtimeMs)
+      };
+    }
+    return {
+      ...saved,
+      ...(meta || {}),
+      messages: saved.messages
+    };
+  }
+
+  const messages = cliData ? cliData.messages : [];
+  return {
+    id,
+    conversationId: convId,
+    title: meta?.title || (messages[0]?.text?.replace(/\s+/g, ' ').slice(0, 48) || 'CLI 对话'),
+    model: meta?.model || cliData?.model || settings.model,
+    cwd: meta?.cwd || cliData?.cwd || settings.cwd,
+    addDirs: Array.isArray(meta?.addDirs) ? meta.addDirs : [],
+    pinned: Boolean(meta?.pinned),
+    source: meta?.source || 'cli',
+    createdAt: meta?.createdAt || (cliData?.createdAt ? Date.parse(cliData.createdAt) || Date.now() : Date.now()),
+    updatedAt: meta?.updatedAt || cliData?.mtimeMs || Date.now(),
+    messages
+  };
+}
+
+ipcMain.handle('conversations:list', () => {
+  return buildConversationList();
+});
+
+ipcMain.handle('conversations:search', (_e, query) => {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  return searchConversationsFullText(buildConversationList(), getConversationFull, q, 30);
+});
+
+ipcMain.handle('conversations:get', (_e, id) => {
+  if (id) activeDesktopConvId = id;
+  return getConversationFull(id);
+});
+
+ipcMain.handle('conversations:save', (_e, conv) => {
+  if (conv && conv.id && mobileBridge) {
+    const live = mobileBridge._findLiveRun(conv.id);
+    if (live && live.origin === 'mobile' && Array.isArray(live.conv?.messages)) {
+      if (!Array.isArray(conv.messages) || conv.messages.length < live.conv.messages.length) {
+        return storage.getConversationMeta(conv.id) || conv;
+      }
+    }
+  }
+  return storage.saveConversation(conv);
+});
+
+ipcMain.handle('conversations:update-meta', (_e, { id, patch }) => {
+  return storage.updateConversationMeta(id, patch || {});
+});
+
+ipcMain.handle('conversations:delete', (_e, id) => {
+  mobileBridge?.markConversationDeleted(id);
+  const res = storage.deleteConversation(id);
+  mobileBridge?.broadcastWs({ event: 'conversations:updated', reason: 'delete', convId: id });
+  return res;
+});
+
+ipcMain.handle('conversations:batch-delete', (_e, ids) => {
+  const arr = Array.isArray(ids) ? ids.filter((x) => typeof x === 'string' && x.trim()) : [];
+  for (const id of arr) {
+    mobileBridge?.markConversationDeleted(id);
+  }
+  const deleted = typeof storage.deleteConversationsBatch === 'function'
+    ? storage.deleteConversationsBatch(arr)
+    : arr.reduce((acc, id) => acc + (storage.deleteConversation(id) ? 1 : 0), 0);
+  mobileBridge?.broadcastWs({ event: 'conversations:updated', reason: 'batch-delete', ids: arr });
+  return { ok: true, deleted };
+});
+
+ipcMain.handle('history:push-prompt', (_e, text) => {
+  return storage.pushPromptHistory(text);
+});
+
+// Chat streaming
+ipcMain.handle('chat:send', (_e, payload) => {
+  const settings = storage.getSettings();
+  const { runId, convId, prompt, conversationId, model, cwd, mode, effort, skipPermissions, sandbox, addDirs } = payload;
+  if (convId) activeDesktopConvId = convId;
+  if (mobileBridge && convId) {
+    const reg = mobileBridge.registerDesktopRun({
+      runId,
+      convId,
+      conversationId: conversationId || null,
+      prompt,
+      model: model || settings.model,
+      cwd: cwd || settings.cwd
+    });
+    if (reg && reg.ok === false) {
+      setImmediate(() => {
+        mainWindow?.webContents.send('chat:event', {
+          runId,
+          type: 'done',
+          result: {
+            ok: false,
+            cancelled: false,
+            conflict: Boolean(reg.conflict),
+            error: reg.error || '该对话已有正在运行的任务'
+          }
+        });
+      });
+      return {
+        ok: false,
+        conflict: Boolean(reg.conflict),
+        activeRunId: reg.activeRunId || '',
+        error: reg.error || '该对话已有正在运行的任务'
+      };
+    }
+  }
+  return runner.runTurn(
+    {
+      runId,
+      prompt,
+      conversationId,
+      model: model || settings.model,
+      cwd: cwd || settings.cwd,
+      mode: mode ?? settings.mode,
+      effort: effort ?? settings.effort,
+      skipPermissions: skipPermissions ?? settings.skipPermissions,
+      sandbox: sandbox ?? settings.sandbox,
+      addDirs: Array.isArray(addDirs) ? addDirs : [],
+      customAgyPath: settings.customAgyPath
+    },
+    {
+      onEvent: (evt) => {
+        mainWindow?.webContents.send('chat:event', { runId, type: 'agy', event: evt });
+        mobileBridge?.mirrorDesktopEvent(runId, 'agy', { event: evt });
+      },
+      onRawOutput: (text) => {
+        mainWindow?.webContents.send('chat:event', { runId, type: 'raw', text });
+        mobileBridge?.mirrorDesktopEvent(runId, 'raw', { text });
+      },
+      onStderr: (text) => {
+        mainWindow?.webContents.send('chat:event', { runId, type: 'stderr', text });
+        mobileBridge?.mirrorDesktopEvent(runId, 'stderr', { text });
+      },
+      onDone: (result) => {
+        mainWindow?.webContents.send('chat:event', { runId, type: 'done', result });
+        mobileBridge?.mirrorDesktopEvent(runId, 'done', { result });
+      }
+    }
+  );
+});
+
+ipcMain.handle('chat:stop', (_e, runId) => {
+  return runner.stopRun(runId);
+});
+
+// Mobile Remote Control Bridge IPC
+ipcMain.handle('mobile:status', (_e, preferredBaseUrl) => {
+  return mobileBridge ? mobileBridge.getStatus(preferredBaseUrl || '') : null;
+});
+
+ipcMain.handle('mobile:update-config', async (_e, cfg) => {
+  const patch = {};
+  if (typeof cfg?.enabled === 'boolean') patch.remoteEnabled = cfg.enabled;
+  if (cfg?.port !== undefined) {
+    const p = Number(cfg.port);
+    if (Number.isInteger(p) && p >= 1024 && p <= 65535) patch.remotePort = p;
+  }
+  if (typeof cfg?.publicUrl === 'string') {
+    patch.remotePublicUrl = cfg.publicUrl.trim().replace(/\/+$/, '');
+  }
+  if (typeof cfg?.tunnelToken === 'string') {
+    patch.remoteTunnelToken = cfg.tunnelToken.trim();
+  }
+  if (typeof cfg?.autoTunnel === 'boolean') {
+    patch.remoteAutoTunnel = cfg.autoTunnel;
+  }
+  const next = storage.updateSettings(patch);
+  if (mobileBridge) {
+    if (next.remoteEnabled !== false) {
+      await mobileBridge.start(next.remotePort);
+    } else {
+      await mobileBridge.stop();
+    }
+    return mobileBridge.getStatus(cfg?.preferredBaseUrl || '');
+  }
+  return null;
+});
+
+ipcMain.handle('mobile:reset-token', (_e, preferredBaseUrl) => {
+  if (!mobileBridge) return null;
+  mobileBridge.resetToken();
+  return mobileBridge.getStatus(preferredBaseUrl || '');
+});
+
+ipcMain.handle('mobile:tunnel-start', async () => {
+  if (!mobileBridge) return null;
+  const res = await mobileBridge.startTunnel();
+  return { ...res, status: mobileBridge.getStatus('') };
+});
+
+ipcMain.handle('mobile:tunnel-stop', () => {
+  if (!mobileBridge) return null;
+  mobileBridge.stopTunnel(true, true);
+  return mobileBridge.getStatus('');
+});
+
+ipcMain.handle('mobile:kick-client', (_e, clientId) => {
+  if (!mobileBridge) return null;
+  const res = mobileBridge.kickClient(clientId);
+  return { ...res, status: mobileBridge.getStatus('') };
+});
+
+ipcMain.handle('mobile:clear-blocked-ips', () => {
+  if (!mobileBridge) return null;
+  const res = mobileBridge.clearBlockedIps();
+  return { ...res, status: mobileBridge.getStatus('') };
+});
+
+// Clipboard image save
+ipcMain.handle('clipboard:save-image', (_e, { dataUrl, ext }) => {
+  if (!dataUrl || typeof dataUrl !== 'string') return null;
+  const match = dataUrl.match(/^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/);
+  if (!match) return null;
+  const detectedExt = ext || (match[1] === 'jpeg' ? 'jpg' : match[1].replace(/[^a-z0-9]/gi, '')) || 'png';
+  const buf = Buffer.from(match[2], 'base64');
+  const saved = storage.savePastedImage(buf, detectedExt);
+  return { ...saved, previewUrl: dataUrl };
+});
+
+// Export conversation to Markdown
+ipcMain.handle('conversation:export-md', async (_e, { title, content }) => {
+  const safeName = String(title || 'conversation').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
+  const res = await dialog.showSaveDialog(mainWindow, {
+    title: '导出对话为 Markdown',
+    defaultPath: path.join(os.homedir(), 'Desktop', `${safeName}.md`),
+    filters: [{ name: 'Markdown 文件', extensions: ['md'] }]
+  });
+  if (res.canceled || !res.filePath) return null;
+  fs.writeFileSync(res.filePath, String(content || ''), 'utf8');
+  return res.filePath;
+});
+
+// Dialogs & OS integration
+ipcMain.handle('dialog:pick-dir', async (_e, defaultPath) => {
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: '选择目录',
+    defaultPath: defaultPath && fs.existsSync(defaultPath) ? defaultPath : os.homedir(),
+    properties: ['openDirectory']
+  });
+  if (res.canceled || !res.filePaths.length) return null;
+  return res.filePaths[0];
+});
+
+ipcMain.handle('dialog:pick-files', async (_e, defaultPath) => {
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: '选择要引用的文件',
+    defaultPath: defaultPath && fs.existsSync(defaultPath) ? defaultPath : os.homedir(),
+    properties: ['openFile', 'multiSelections']
+  });
+  if (res.canceled || !res.filePaths.length) return [];
+  return res.filePaths;
+});
+
+ipcMain.handle('shell:open-external', async (_e, url) => {
+  if (!url) return;
+  if (/^(https?:|mailto:)/i.test(url)) {
+    await shell.openExternal(url);
+  } else if (/^file:\/\//i.test(url)) {
+    const filePath = normalizeFileUrlToPath(url);
+    if (fs.existsSync(filePath)) {
+      shell.showItemInFolder(filePath);
+    }
+  } else if (fs.existsSync(url)) {
+    shell.showItemInFolder(url);
+  }
+});
+
+ipcMain.handle('shell:show-in-folder', (_e, filePath) => {
+  if (filePath && fs.existsSync(filePath)) {
+    shell.showItemInFolder(filePath);
+    return true;
+  }
+  return false;
+});
+
+ipcMain.handle('shell:open-file', async (_e, filePath) => {
+  if (filePath && fs.existsSync(filePath)) {
+    await shell.openPath(filePath);
+    return true;
+  }
+  return false;
+});
+
+ipcMain.handle('app:notify', (_e, { title, body }) => {
+  const settings = storage.getSettings();
+  if (!settings.notifyOnBackgroundDone) return false;
+  if (mainWindow && mainWindow.isFocused()) return false;
+  if (!Notification.isSupported()) return false;
+  const n = new Notification({
+    title: title || 'Antigravity Desktop',
+    body: body || '任务已完成'
+  });
+  n.on('click', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+  n.show();
+  return true;
+});
+
+ipcMain.handle('markdown:render', (_e, text) => {
+  try {
+    return marked.parse(text || '');
+  } catch {
+    return `<p>${escapeHtml(text || '')}</p>`;
+  }
+});
+
+function getMainConversationForSideChat(id) {
+  if (!id) return null;
+  const live = mobileBridge?._findLiveRun(id);
+  if (live && live.conv) {
+    if (live.origin === 'desktop') {
+      const base = getConversationFull(live.convId) || live.conv;
+      const msgs = Array.isArray(base?.messages) ? base.messages.slice() : [];
+      if (live.msg) {
+        const idx = msgs.findIndex((m) => m && m.id === live.msg.id);
+        if (idx >= 0) msgs[idx] = live.msg;
+        else msgs.push(live.msg);
+      }
+      return { ...(base || {}), messages: msgs };
+    }
+    return live.conv;
+  }
+  return getConversationFull(id);
+}
+
+sideChatManager = new SideChatManager({
+  storage,
+  runner,
+  getConversationFull: getMainConversationForSideChat,
+  onEvent: (evt) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('sidechat:event', evt);
+    }
+    if (mobileBridge && mobileBridge.running) {
+      mobileBridge.broadcastWs({ event: evt.type, ...evt });
+    }
+  }
+});
+
+ipcMain.handle('sidechat:get', (_e, scopeId) => {
+  return sideChatManager.getThread(scopeId || 'global');
+});
+
+ipcMain.handle('sidechat:send', (_e, payload) => {
+  return sideChatManager.send({ ...(payload || {}), origin: 'desktop' });
+});
+
+ipcMain.handle('sidechat:stop', (_e, scopeId) => {
+  return sideChatManager.stop(scopeId || 'global');
+});
+
+ipcMain.handle('sidechat:clear', (_e, scopeId) => {
+  return sideChatManager.clear(scopeId || 'global');
+});
+
+app.whenReady().then(() => {
+  if (!gotSingleInstanceLock) return;
+  mobileBridge = new MobileBridgeServer({
+    storage,
+    runner,
+    sideChatManager,
+    buildConversationList,
+    getConversationFull,
+    getExtraPreviewRoots: () => getDesktopAllowedPreviewRoots(activeDesktopConvId),
+    renderMarkdown: (t) => {
+      try {
+        return marked.parse(t || '');
+      } catch {
+        return `<p>${escapeHtml(t || '')}</p>`;
+      }
+    },
+    highlightCodeLines,
+    onDesktopSync: (evt) => {
+      if (evt?.type === 'bridge:status') refreshTrayMenu();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('mobile:event', evt);
+      }
+    }
+  });
+  ensureSystemTray();
+  const bootSettings = storage.getSettings();
+  if (bootSettings.remoteEnabled !== false) {
+    mobileBridge
+      .start()
+      .then((res) => {
+        refreshTrayMenu();
+        if (res?.ok && bootSettings.remoteAutoTunnel) {
+          mobileBridge.startTunnel().catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }
+  const startHidden = process.argv.includes('--hidden') && Boolean(tray);
+  createWindow(startHidden);
+  try {
+    powerMonitor.on('resume', () => {
+      mobileBridge?.handleSystemResume();
+    });
+  } catch {}
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow(false);
+    else showAndFocusMainWindow();
+  });
+});
+
+app.on('before-quit', () => {
+  isQuitting = true;
+  if (tray) {
+    try { tray.destroy(); } catch {}
+    tray = null;
+  }
+  mobileBridge?.stop().catch(() => {});
+  storage.saveStateNow();
+});
+
+app.on('window-all-closed', () => {
+  if (!isQuitting && tray && !allowMultiInstance) return;
+  runner.stopAll();
+  mobileBridge?.stop().catch(() => {});
+  storage.saveStateNow();
+  if (process.platform !== 'darwin') app.quit();
+});

@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; connect-src 'self' http: https: ws: wss:; font-src 'self' data:;" />
+  <meta name="theme-color" content="#0b0e14" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <title>Antigravity Mobile</title>
+  <link rel="stylesheet" href="mobile.css" />
+</head>
+<body>
+  <!-- Instant Startup Connecting Splash (prevents black screen while waking/reconnecting PC) -->
+  <section class="view-boot" id="view-boot">
+    <div class="boot-card">
+      <div class="connect-logo boot-logo">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="12" r="9" stroke="url(#bGrad)" stroke-width="2"/>
+          <path d="M12 5L16.5 16.5L12 13.8L7.5 16.5L12 5Z" fill="url(#bGrad)"/>
+          <defs>
+            <linearGradient id="bGrad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#818cf8"/>
+              <stop offset="1" stop-color="#38bdf8"/>
+            </linearGradient>
+          </defs>
+        </svg>
+      </div>
+      <div class="boot-title" id="boot-title">正在启动 Antigravity…</div>
+      <div class="boot-status" id="boot-status"><span class="tool-spin"></span><span id="boot-status-text">正在连接上次使用的电脑…</span></div>
+      <div class="boot-url" id="boot-url" style="display:none"></div>
+      <div class="boot-acts" id="boot-acts" style="display:none">
+        <button class="c-btn-scan" id="btn-boot-switch" type="button">📷 扫码 / 切换其他电脑</button>
+        <button class="c-btn-sec" id="btn-boot-offline" type="button" style="display:none;width:100%;height:42px">📂 离线查看历史缓存</button>
+        <button class="c-btn-sec" id="btn-boot-fleet" type="button" style="display:none;width:100%;height:42px">打开多机集群总控台</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Connect / Pairing Screen -->
+  <section class="view-connect" id="view-connect" style="display:none">
+    <div class="connect-scroll">
+      <div class="connect-hero">
+        <div class="connect-logo">
+          <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
+            <circle cx="12" cy="12" r="9" stroke="url(#mGrad)" stroke-width="2"/>
+            <path d="M12 5L16.5 16.5L12 13.8L7.5 16.5L12 5Z" fill="url(#mGrad)"/>
+            <defs>
+              <linearGradient id="mGrad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#818cf8"/>
+                <stop offset="1" stop-color="#38bdf8"/>
+              </linearGradient>
+            </defs>
+          </svg>
+        </div>
+        <h1>Antigravity Mobile</h1>
+        <p>连接电脑端 Antigravity，随时随地发送指令并实时查看执行结果</p>
+      </div>
+
+      <div class="saved-hosts-wrap" id="saved-hosts-wrap" style="display:none">
+        <div class="saved-hosts-head">
+          <div class="saved-hosts-title">已保存的电脑（点击直连切换）</div>
+          <button class="d-link-btn" id="btn-c-probe-hosts" type="button">检测在线</button>
+        </div>
+        <div class="saved-hosts-list" id="saved-hosts-list"></div>
+      </div>
+
+      <div class="connect-card">
+        <div class="c-card-head">
+          <strong id="c-form-title">添加新电脑</strong>
+          <div style="display:flex;gap:10px;align-items:center">
+            <button class="d-link-btn" id="btn-c-import-fleet" type="button">批量导入</button>
+            <button class="d-link-btn" id="btn-c-clear-form" type="button" style="display:none">清空新增</button>
+          </div>
+        </div>
+
+        <button class="c-btn-scan" id="btn-c-scan-qr" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" y1="12" x2="17" y2="12"/></svg>
+          <span>扫码一键连接 / 添加电脑</span>
+        </button>
+
+        <div class="c-field">
+          <label for="c-paste-link">一键粘贴配对链接（自动识别地址与配对码）</label>
+          <div class="c-row">
+            <input type="text" id="c-paste-link" placeholder="粘贴 http://192.168.x.x:3789/?token=..." autocomplete="off" />
+            <button class="c-btn-sec" id="btn-parse-link" type="button">解析</button>
+          </div>
+        </div>
+
+        <div class="c-divider"><span>或手动填写电脑连接信息</span></div>
+
+        <div class="c-field">
+          <label for="c-url">主地址（局域网 IP 或公网 / Tailscale 地址）</label>
+          <input type="url" id="c-url" placeholder="http://192.168.x.x:3789" autocomplete="off" />
+        </div>
+
+        <div class="c-field">
+          <label for="c-fallback-url">备用地址（可选 · 主地址离线时自动故障转移）</label>
+          <div class="c-row">
+            <input type="url" id="c-fallback-url" placeholder="https://xxxx.trycloudflare.com 或 Tailscale IP" autocomplete="off" />
+            <button class="c-btn-sec" id="btn-c-scan-fallback" type="button" title="扫码填入备用地址" aria-label="扫码填入备用地址">扫码</button>
+          </div>
+        </div>
+
+        <div class="c-field">
+          <label for="c-token">安全配对码 (Token)</label>
+          <input type="text" id="c-token" placeholder="在电脑端「手机遥控」弹窗中复制" autocomplete="off" />
+        </div>
+
+        <div class="c-field">
+          <label for="c-label">备注名称与颜色标识（防止多机误操作）</label>
+          <input type="text" id="c-label" placeholder="家里台式机 / 公司电脑 / GPU服务器" autocomplete="off" />
+          <div class="c-color-row" id="c-color-picker">
+            <button class="c-color-dot active" data-host-color="indigo" type="button" aria-label="靛蓝"></button>
+            <button class="c-color-dot" data-host-color="emerald" type="button" aria-label="翠绿"></button>
+            <button class="c-color-dot" data-host-color="sky" type="button" aria-label="天蓝"></button>
+            <button class="c-color-dot" data-host-color="amber" type="button" aria-label="琥珀"></button>
+            <button class="c-color-dot" data-host-color="rose" type="button" aria-label="玫红"></button>
+            <button class="c-color-dot" data-host-color="purple" type="button" aria-label="紫罗兰"></button>
+          </div>
+        </div>
+
+        <div class="c-error" id="c-error" style="display:none"></div>
+
+        <button class="c-btn-primary" id="btn-connect" type="button">连接电脑</button>
+        <button class="c-btn-sec" id="btn-connect-offline" type="button" style="display:none;width:100%;height:42px;margin-top:8px">📂 离线查看历史缓存</button>
+        <button class="c-btn-ghost" id="btn-back-chat" type="button" style="display:none">返回当前对话</button>
+      </div>
+
+      <div class="connect-tips">
+        <div>1. 在电脑端打开 Antigravity Desktop，点击右上角手机图标开启服务</div>
+        <div>2. 局域网同 Wi-Fi 下直接扫码，外出时可使用 Tailscale / 穿透地址</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Main Chat App Shell -->
+  <section class="view-chat" id="view-chat" style="display:none">
+    <!-- Top App Bar -->
+    <header class="m-header">
+      <button class="m-icon-btn" id="btn-open-drawer" type="button" aria-label="会话列表" aria-expanded="false" aria-controls="m-drawer">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        <span class="m-running-badge" id="m-running-badge" style="display:none">0</span>
+      </button>
+
+      <div class="m-header-center" id="btn-header-sheet">
+        <div class="m-header-title" id="m-chat-title">新对话</div>
+        <div class="m-header-sub">
+          <span class="ws-dot" id="ws-dot"></span>
+          <span class="m-host-pill hc-indigo" id="m-host-pill" style="display:none">PC</span>
+          <span id="m-header-meta">连接中…</span>
+        </div>
+      </div>
+
+      <div class="m-header-right">
+        <button class="m-ctx-btn level-ok" id="btn-m-ctx" type="button" title="上下文占用" aria-label="上下文占用与额度">
+          <svg width="16" height="16" viewBox="0 0 20 20">
+            <circle class="ctx-bg" cx="10" cy="10" r="7" fill="none" stroke-width="2.4"/>
+            <circle class="ctx-fg" id="m-ctx-ring" cx="10" cy="10" r="7" fill="none" stroke-width="2.4" stroke-dasharray="43.98" stroke-dashoffset="43.98" stroke-linecap="round" transform="rotate(-90 10 10)"/>
+          </svg>
+          <span id="m-ctx-pct">0%</span>
+        </button>
+        <button class="m-icon-btn m-sidechat-entry-btn" id="btn-m-sidechat" type="button" title="侧边聊天（旁路提问）" aria-label="侧边聊天" aria-expanded="false" aria-controls="m-sidechat-drawer">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 10h8"/><path d="M8 13h5"/></svg>
+          <span class="m-sidechat-dot" id="m-sidechat-dot" style="display:none"></span>
+        </button>
+        <button class="m-icon-btn" id="btn-open-sheet" type="button" aria-label="工作台" aria-expanded="false" aria-controls="m-sheet">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+        </button>
+        <button class="m-icon-btn" id="btn-m-new-chat" type="button" aria-label="新建对话">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Offline / Reconnecting Banner -->
+    <div class="m-net-banner" id="m-net-banner" style="display:none">
+      <span id="m-net-text">与电脑的连接已断开，正在重连…</span>
+      <button id="btn-m-reconnect" type="button">立即重连</button>
+    </div>
+
+    <!-- Offline Read-Only Cache Banner -->
+    <div class="m-offline-banner" id="m-offline-banner" style="display:none">
+      <span id="m-offline-text">离线只读模式 · 电脑上线后自动重连</span>
+      <button id="btn-m-offline-retry" type="button">重连</button>
+    </div>
+
+    <!-- Auto-Update Banner (Native APK Update / Web OTA Hot-Update) -->
+    <div class="m-update-banner" id="m-update-banner" style="display:none">
+      <div class="m-update-info">
+        <span id="m-update-text">发现新版本</span>
+        <div class="m-update-track" id="m-update-track" style="display:none"><div class="m-update-fill" id="m-update-fill"></div></div>
+      </div>
+      <div class="m-update-actions">
+        <button class="m-update-btn" id="btn-m-update-go" type="button">立即更新</button>
+        <button class="m-update-close" id="btn-m-update-dismiss" type="button" aria-label="忽略">&times;</button>
+      </div>
+    </div>
+
+    <!-- In-Chat Find Bar -->
+    <div class="m-find-bar" id="m-find-bar" style="display:none">
+      <input type="search" id="m-find-input" placeholder="在当前对话中搜索关键词…" aria-label="在当前对话中搜索关键词" autocomplete="off" />
+      <span class="m-find-cnt" id="m-find-cnt">0/0</span>
+      <button class="m-find-btn" id="btn-m-find-prev" type="button" aria-label="上一处">↑</button>
+      <button class="m-find-btn" id="btn-m-find-next" type="button" aria-label="下一处">↓</button>
+      <button class="m-find-btn" id="btn-m-find-close" type="button" aria-label="关闭">&times;</button>
+    </div>
+
+    <!-- Scrollable Message Feed -->
+    <main class="m-feed" id="m-feed">
+      <div class="m-feed-inner" id="m-feed-inner"></div>
+    </main>
+
+    <!-- Composer Area -->
+    <footer class="m-composer-wrap">
+      <button class="m-scroll-bottom" id="btn-m-scroll-bottom" style="display:none" type="button" aria-label="回到底部">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+        <span>回到底部</span>
+      </button>
+
+      <!-- Persistent Offline Outbox bar -->
+      <div class="m-outbox-bar" id="m-outbox-bar" style="display:none"></div>
+
+      <!-- Queued messages banner -->
+      <div class="m-queue-bar" id="m-queue-bar" style="display:none"></div>
+
+      <!-- Attached images strip -->
+      <div class="m-attach-strip" id="m-attach-strip" style="display:none"></div>
+
+      <!-- Slash command / PC Skills popover -->
+      <div class="m-slash-menu" id="m-slash-menu" style="display:none"></div>
+      <!-- @ Workspace file mention autocomplete popover -->
+      <div class="m-slash-menu" id="m-mention-menu" style="display:none"></div>
+
+      <!-- Orchestration Mode Live Banner -->
+      <div class="m-orch-banner" id="m-orch-banner" style="display:none">
+        <span class="m-orch-banner-dot"></span>
+        <span class="m-orch-banner-text" id="m-orch-banner-text">编排模式已开启：首条消息自动触发 /swarm</span>
+        <button class="m-orch-banner-btn" id="btn-m-orch-open" type="button">编排配置</button>
+        <button class="m-orch-banner-close" id="btn-m-orch-exit" type="button" title="退出编排模式" aria-label="退出编排模式">&times;</button>
+      </div>
+      <!-- Inline Live Sub-Agents Activity Strip -->
+      <div class="m-orch-workers-strip" id="m-orch-workers" style="display:none"></div>
+
+      <!-- Quick prompt chips -->
+      <div class="m-quick-chips" id="m-quick-chips">
+        <button class="q-chip q-chip-orch" id="btn-m-orch-toggle" type="button" role="switch" aria-checked="false" title="切换编排模式（Swarm）">
+          <span class="m-orch-switch-track" aria-hidden="true"><span class="m-orch-switch-thumb"></span></span>
+          <span class="m-orch-switch-label">⚡ 编排</span>
+          <span class="m-orch-switch-live" aria-hidden="true"></span>
+        </button>
+        <button class="q-chip" data-quick="请汇报当前工作区的 git 状态和最近改动">Git 状态</button>
+        <button class="q-chip" data-quick="/plan ">/plan</button>
+        <button class="q-chip" data-quick="/compact">/compact</button>
+        <button class="q-chip" data-quick="请总结目前已完成的工作和下一步计划">总结进展</button>
+        <button class="q-chip" data-quick="请检查项目有没有语法或测试报错并修复">排查修复</button>
+      </div>
+
+      <div class="m-composer-box">
+        <input type="file" id="m-file-input" accept="image/*,.pdf,.txt,.md,.log,.json,.csv,.xml,.yaml,.yml,.js,.ts,.tsx,.py,.java,.cs,.cpp,.c,.h,.go,.rs,.sh,.ps1,.html,.css,.sql,.zip" multiple style="display:none" />
+        <button class="m-tool-btn" id="btn-m-photo" type="button" title="上传手机照片或文档给电脑分析" aria-label="上传照片或文件">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+        </button>
+        <button class="m-tool-btn" id="btn-m-voice" type="button" style="display:none" title="语音输入指令" aria-label="语音输入">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+        </button>
+        <textarea id="m-prompt-input" rows="1" placeholder="输入指令发送给电脑端 Antigravity…" aria-label="输入指令"></textarea>
+        <button class="m-stop-btn" id="btn-m-stop" type="button" style="display:none" title="停止电脑端执行" aria-label="停止生成">
+          <svg width="13" height="13" viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" rx="1.5" fill="currentColor"/></svg>
+        </button>
+        <button class="m-send-btn" id="btn-m-send" type="button" title="发送" aria-label="发送消息">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+        </button>
+      </div>
+    </footer>
+  </section>
+
+  <!-- Slide-out Left Drawer -->
+  <div class="m-backdrop" id="m-drawer-backdrop" style="display:none"></div>
+  <aside class="m-drawer" id="m-drawer" role="dialog" aria-modal="true" aria-label="会话列表与电脑切换">
+    <div class="drawer-head" id="d-head-host-toggle" role="button" tabindex="0" aria-expanded="false" aria-controls="d-host-switcher">
+      <div class="drawer-pc-info">
+        <div class="drawer-pc-name-row">
+          <span class="drawer-pc-name" id="d-pc-name">Antigravity PC</span>
+          <span class="drawer-pc-count" id="d-pc-count" style="display:none">1台</span>
+          <span class="drawer-pc-caret" id="d-pc-caret">▾</span>
+        </div>
+        <div class="drawer-pc-url" id="d-pc-url">--</div>
+      </div>
+      <button class="m-icon-btn" id="btn-switch-host" type="button" title="切换或添加电脑" aria-label="切换或添加电脑" aria-expanded="false">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 1l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 23l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+      </button>
+    </div>
+
+    <!-- Multi-PC Quick Switcher Panel inside Drawer -->
+    <div class="d-host-switcher" id="d-host-switcher" style="display:none">
+      <div class="d-host-sw-head">
+        <span>已配对的电脑</span>
+        <div class="d-host-sw-acts">
+          <button class="d-link-btn" id="btn-d-scan-host" type="button">📷 扫码</button>
+          <button class="d-link-btn" id="btn-d-fleet" type="button">总览</button>
+          <button class="d-link-btn" id="btn-d-probe-hosts" type="button">刷新</button>
+          <button class="d-link-btn" id="btn-d-add-host" type="button">+ 添加</button>
+        </div>
+      </div>
+      <div class="d-host-sw-list" id="d-host-sw-list"></div>
+    </div>
+
+    <div class="drawer-controls">
+      <button class="d-new-btn" id="btn-d-new-chat" type="button">+ 新建对话</button>
+      <input type="search" class="d-search" id="d-search" placeholder="搜索对话标题或正文内容…" aria-label="搜索对话标题或正文内容" />
+      <div class="d-filters" id="d-filters">
+        <button class="d-filter active" data-filter="all" type="button">全部</button>
+        <button class="d-filter" data-filter="running" type="button">运行中</button>
+        <button class="d-filter" data-filter="pinned" type="button">置顶</button>
+        <button class="d-filter d-filter-batch" id="btn-d-batch" type="button">批量</button>
+      </div>
+    </div>
+
+    <div class="drawer-list" id="d-conv-list"></div>
+
+    <!-- Mobile Drawer Batch Delete Bar -->
+    <div class="d-batch-bar" id="d-batch-bar" style="display:none">
+      <button class="d-link-btn" id="btn-d-batch-all" type="button">全选</button>
+      <button class="m-btn-danger-outline" id="btn-d-batch-del" type="button" style="width:auto;height:30px;padding:0 12px;font-size:12px">删除 (0)</button>
+      <button class="d-link-btn" id="btn-d-batch-cancel" type="button">取消</button>
+    </div>
+
+    <!-- Bottom Quota Card inside Drawer -->
+    <div class="d-quota-box" id="d-quota-box">
+      <div class="d-quota-head">
+        <span id="d-quota-title">额度加载中…</span>
+        <button class="d-link-btn" id="btn-d-refresh-quota" type="button">刷新</button>
+      </div>
+      <div class="d-quota-bars" id="d-quota-bars"></div>
+    </div>
+
+    <div class="drawer-foot">
+      <button class="d-foot-btn" id="btn-d-theme" type="button">切换深浅主题</button>
+      <a class="d-foot-btn accent" id="btn-d-download-apk" href="#" style="display:none">下载安卓 APK</a>
+    </div>
+  </aside>
+
+  <!-- Slide-out Right Side Chat Drawer -->
+  <div class="m-backdrop" id="m-sidechat-backdrop" style="display:none"></div>
+  <aside class="m-sidechat-drawer" id="m-sidechat-drawer" role="dialog" aria-modal="true" aria-label="侧边聊天">
+    <div class="m-sc-head">
+      <div class="m-sc-title-row">
+        <span class="m-sc-title">💬 侧边聊天</span>
+        <div class="m-sc-scope-pills" id="m-sc-scope-pills" role="tablist" aria-label="侧边聊作用域">
+          <button class="m-sc-scope-btn active" id="btn-m-sc-scope-conv" data-sc-scope="conv" type="button" role="tab" aria-selected="true">当前旁路</button>
+          <button class="m-sc-scope-btn" id="btn-m-sc-scope-global" data-sc-scope="global" type="button" role="tab" aria-selected="false">全局</button>
+        </div>
+      </div>
+      <div class="m-sc-head-acts">
+        <button class="m-sc-clear-btn" id="btn-m-sidechat-clear" type="button" title="清空当前侧边聊" aria-label="清空侧边聊天">清空</button>
+        <button class="m-icon-btn" id="btn-m-sidechat-close" type="button" title="关闭侧边聊天" aria-label="关闭侧边聊天">&times;</button>
+      </div>
+    </div>
+
+    <div class="m-sc-controls">
+      <div class="m-sc-controls-row">
+        <button class="m-sc-ctx-btn active" id="btn-m-sidechat-ctx" type="button" aria-pressed="true" title="自动摘录主对话近期要点，不打断主队列、不污染主历史">🔗 带主上下文</button>
+        <select class="m-sc-model-select" id="m-sidechat-model" aria-label="侧边聊模型">
+          <option value="">跟随主模型</option>
+        </select>
+      </div>
+      <div class="m-sc-ctx-hint" id="m-sc-ctx-hint">独立旁路提问 · 不打断主任务、不污染主对话</div>
+      <div class="m-sc-quote-bar" id="m-sidechat-quote-bar" style="display:none">
+        <span class="m-sc-quote-label">引用</span>
+        <span class="m-sc-quote-text" id="m-sc-quote-text"></span>
+        <button class="m-sc-quote-clear" id="btn-m-sidechat-quote-clear" type="button" aria-label="清除引用">&times;</button>
+      </div>
+    </div>
+
+    <div class="m-sc-feed" id="m-sidechat-feed"></div>
+
+    <div class="m-sc-composer">
+      <textarea id="m-sidechat-input" rows="1" placeholder="输入临时旁路提问，不打断主任务…" aria-label="侧边聊天输入框"></textarea>
+      <button class="m-stop-btn" id="btn-m-sidechat-stop" type="button" style="display:none" title="停止侧边聊生成" aria-label="停止侧边聊">
+        <svg width="13" height="13" viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" rx="1.5" fill="currentColor"/></svg>
+      </button>
+      <button class="m-send-btn" id="btn-m-sidechat-send" type="button" title="发送侧边聊" aria-label="发送侧边聊">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+      </button>
+    </div>
+  </aside>
+
+  <!-- Workbench Bottom Sheet (Settings / Git Diff / Quota & Context) -->
+  <div class="m-backdrop" id="m-sheet-backdrop" style="display:none"></div>
+  <section class="m-sheet" id="m-sheet" role="dialog" aria-modal="true" aria-label="工作台面板">
+    <div class="sheet-handle-bar"><span class="sheet-handle"></span></div>
+    <div class="sheet-tabs" id="m-sheet-tabs" role="tablist">
+      <button class="sheet-tab active" data-tab="control" type="button" role="tab" aria-selected="true">控制</button>
+      <button class="sheet-tab" data-tab="orch" type="button" role="tab" aria-selected="false">编排<span class="m-orch-tab-badge" id="m-orch-tab-badge" style="display:none"></span></button>
+      <button class="sheet-tab" data-tab="git" type="button" role="tab" aria-selected="false">变更</button>
+      <button class="sheet-tab" data-tab="files" type="button" role="tab" aria-selected="false">文件</button>
+      <button class="sheet-tab" data-tab="shell" type="button" role="tab" aria-selected="false">终端</button>
+      <button class="sheet-tab" data-tab="status" type="button" role="tab" aria-selected="false">额度</button>
+    </div>
+    <div class="sheet-body" id="m-sheet-body"></div>
+  </section>
+
+  <!-- Multi-Machine Fleet Overview & Broadcast Modal -->
+  <div class="m-modal" id="m-fleet-modal" role="dialog" aria-modal="true" aria-label="多机集群总控台" style="display:none">
+    <div class="m-modal-head">
+      <div class="m-modal-title-wrap">
+        <div class="m-modal-title">多机集群总控台</div>
+        <div class="m-modal-sub" id="m-fleet-sub">正在检测全部电脑状态…</div>
+      </div>
+      <button class="c-btn-sec" id="btn-m-fleet-refresh" type="button" style="height:36px;padding:0 12px;font-size:12px">刷新</button>
+      <button class="m-icon-btn" id="btn-m-close-fleet" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="m-modal-body" id="m-fleet-body"></div>
+  </div>
+
+  <!-- Quick Model Picker Modal -->
+  <div class="m-modal" id="m-model-modal" role="dialog" aria-modal="true" aria-label="快速切换模型" style="display:none">
+    <div class="m-modal-head">
+      <div class="m-modal-title-wrap">
+        <div class="m-modal-title">快速切换模型</div>
+        <div class="m-modal-sub" id="m-model-sub">点击选择 · 点星标收藏置顶</div>
+      </div>
+      <button class="c-btn-sec" id="btn-m-model-refresh" type="button" style="height:36px;padding:0 12px;font-size:12px">刷新</button>
+      <button class="m-icon-btn" id="btn-m-close-model" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="m-model-search-wrap">
+      <input type="search" class="d-search" id="m-model-search" placeholder="搜索模型名称（如 claude / flash / neon / xhigh）…" aria-label="搜索模型" autocomplete="off" />
+    </div>
+    <div class="m-modal-body" id="m-model-list"></div>
+  </div>
+
+  <!-- Fullscreen File / Diff Preview Modal -->
+  <div class="m-modal" id="m-preview-modal" role="dialog" aria-modal="true" aria-labelledby="m-preview-title" style="display:none">
+    <div class="m-modal-head">
+      <div class="m-modal-title-wrap">
+        <div class="m-modal-title" id="m-preview-title">预览</div>
+        <div class="m-modal-sub" id="m-preview-sub"></div>
+      </div>
+      <button class="c-btn-sec" id="btn-m-preview-copy" type="button" style="height:36px;padding:0 12px;font-size:12px;display:none">复制</button>
+      <button class="m-icon-btn" id="btn-m-close-preview" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="m-modal-body" id="m-preview-body"></div>
+  </div>
+
+  <!-- Fullscreen Image Lightbox Modal -->
+  <div class="m-lightbox" id="m-lightbox" role="dialog" aria-modal="true" aria-labelledby="m-lb-title" style="display:none">
+    <div class="m-lightbox-head">
+      <div class="m-modal-title-wrap">
+        <div class="m-modal-title" id="m-lb-title">图片预览</div>
+        <div class="m-modal-sub" id="m-lb-sub">双指捏合 / 双击缩放 · 拖拽平移</div>
+      </div>
+      <button class="c-btn-sec" id="btn-m-lb-zoom" type="button" style="height:36px;padding:0 10px;font-size:12px">放大 2×</button>
+      <button class="c-btn-sec" id="btn-m-lb-save" type="button" style="height:36px;padding:0 10px;font-size:12px">保存相册</button>
+      <button class="c-btn-sec" id="btn-m-lb-share" type="button" style="height:36px;padding:0 10px;font-size:12px">分享图片</button>
+      <a class="c-btn-sec" id="btn-m-lb-open" href="#" download style="height:36px;padding:0 10px;font-size:12px;display:none;align-items:center;text-decoration:none">下载</a>
+      <button class="m-icon-btn" id="btn-m-close-lb" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="m-lightbox-stage" id="m-lb-stage">
+      <img id="m-lb-img" src="" alt="Preview" />
+    </div>
+  </div>
+
+  <!-- Synced Prompt Templates Modal -->
+  <div class="m-modal" id="m-templates-modal" role="dialog" aria-modal="true" aria-label="提示词模板库" style="display:none">
+    <div class="m-modal-head">
+      <div class="m-modal-title-wrap">
+        <div class="m-modal-title">提示词模板库</div>
+        <div class="m-modal-sub" id="m-tpl-sub">与电脑端实时同步 · 点击填入或一键发送</div>
+      </div>
+      <button class="m-icon-btn" id="btn-m-close-tpl" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="m-modal-body" id="m-tpl-body"></div>
+  </div>
+
+  <!-- Confirm / Rename Modal -->
+  <div class="m-confirm-backdrop" id="m-confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="m-confirm-title" aria-describedby="m-confirm-desc" style="display:none">
+    <div class="m-confirm-card">
+      <div class="m-confirm-title" id="m-confirm-title">确认删除对话</div>
+      <div class="m-confirm-desc" id="m-confirm-desc">删除后将从电脑端移除此对话记录，无法恢复。</div>
+      <input class="s-input" id="m-confirm-input" type="text" style="display:none" autocomplete="off" />
+      <div class="m-confirm-actions">
+        <button class="c-btn-sec" id="btn-m-confirm-cancel" type="button">取消</button>
+        <button class="m-btn-danger" id="btn-m-confirm-ok" type="button">删除</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Browser fallback QR image input -->
+  <input type="file" id="m-qr-file-input" accept="image/*" style="display:none" />
+
+  <!-- Floating Toast -->
+  <div class="m-toast-wrap" id="m-toast-wrap"></div>
+
+  <script src="mobile.js"></script>
+</body>
+</html>

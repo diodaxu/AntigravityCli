@@ -1,0 +1,1071 @@
+(function () {
+  const AG = (window.AG = window.AG || {});
+
+  function isNearBottom(threshold = 130) {
+    const vp = AG.els.messagesViewport;
+    return vp.scrollHeight - vp.scrollTop - vp.clientHeight < threshold;
+  }
+
+  AG.scrollToBottom = function scrollToBottom(smooth = false) {
+    const vp = AG.els.messagesViewport;
+    if (smooth) {
+      vp.scrollTo({ top: vp.scrollHeight, behavior: 'smooth' });
+    } else {
+      vp.scrollTop = vp.scrollHeight;
+    }
+    AG.updateScrollBottomButton();
+  };
+
+  AG.updateScrollBottomButton = function updateScrollBottomButton() {
+    const vp = AG.els.messagesViewport;
+    const hasOverflow = vp.scrollHeight - vp.clientHeight > 160;
+    const away = vp.scrollHeight - vp.clientHeight - vp.scrollTop > 160;
+    const btn = AG.els.btnScrollBottom;
+    btn.style.display = hasOverflow && away ? 'inline-flex' : 'none';
+    if (hasOverflow && away) {
+      const isLive = Boolean(AG.state.activeConv && AG.state.activeRuns.has(AG.state.activeConv.id));
+      btn.classList.toggle('is-live', isLive);
+      const lbl = btn.querySelector('span');
+      if (lbl) lbl.textContent = isLive ? '新内容 · 回到底部' : '回到底部';
+    }
+  };
+
+  const renderedToolMap = new Map();
+
+  function getToolFingerprint(tool) {
+    const pSize = tool.parameters
+      ? typeof tool.parameters === 'string'
+        ? tool.parameters.length
+        : Object.keys(tool.parameters).length
+      : 0;
+    return `${tool.state || ''}|${tool.name || ''}|${tool.duration || ''}|${(tool.output || '').length}|${tool._rev || 0}|${pSize}`;
+  }
+
+  AG.buildToolDetailsHtml = function buildToolDetailsHtml(tool) {
+    if (!tool) return '';
+    const diffHtml = AG.renderToolDiffHtml(tool);
+    const paramsHtml =
+      tool.parameters && !diffHtml
+        ? `<div class="tool-detail-label">参数</div><pre>${AG.escapeHtml(
+            typeof tool.parameters === 'string' ? tool.parameters : JSON.stringify(tool.parameters, null, 2)
+          )}</pre>`
+        : tool.parameters && diffHtml
+        ? `<details class="tool-raw-params"><summary>查看原始参数 JSON</summary><pre>${AG.escapeHtml(
+            JSON.stringify(tool.parameters, null, 2)
+          )}</pre></details>`
+        : '';
+
+    const outputHtml = tool.output
+      ? `<div class="tool-detail-row">
+           <span class="tool-detail-label">输出</span>
+           <button class="tool-copy-out-btn" data-copy-tool-out="1" title="复制输出结果">复制输出</button>
+         </div>
+         <pre class="tool-output-pre">${AG.escapeHtml(tool.output)}</pre>`
+      : '';
+
+    return `${diffHtml}${paramsHtml}${outputHtml}`;
+  };
+
+  AG.ensureToolDetailsPopulated = function ensureToolDetailsPopulated(cardEl) {
+    if (!cardEl) return;
+    const detailsEl = cardEl.querySelector(':scope > .tool-details');
+    if (!detailsEl || detailsEl.dataset.lazy !== '1') return;
+    const tool = renderedToolMap.get(cardEl.dataset.toolKey);
+    detailsEl.innerHTML = AG.buildToolDetailsHtml(tool);
+    delete detailsEl.dataset.lazy;
+  };
+
+  function buildToolCardHtml(tool, toolKey, isOpen) {
+    renderedToolMap.set(toolKey, tool);
+    const cat = AG.getToolCategory(tool.name);
+    const isActive = tool.state === 'ACTIVE';
+    const isCancelled = tool.state === 'CANCELLED';
+    const summary = AG.summarizeToolParams(tool);
+    const filePath = AG.extractToolFilePath(tool);
+    const dur = tool.duration
+      ? `${tool.duration.toFixed(1)}s`
+      : isActive && tool.startedAt
+      ? `${((Date.now() - tool.startedAt) / 1000).toFixed(1)}s`
+      : '';
+
+    const detailsInner = isOpen ? AG.buildToolDetailsHtml(tool) : '';
+    const lazyAttr = isOpen ? '' : ' data-lazy="1"';
+
+    const openFileBtn = filePath
+      ? `<button class="tool-file-btn" data-preview-path="${AG.escapeHtml(filePath)}" title="预览文件：${AG.escapeHtml(filePath)}">预览</button>
+         <button class="tool-file-btn" data-reveal-path="${AG.escapeHtml(filePath)}" title="在资源管理器中定位：${AG.escapeHtml(filePath)}">定位</button>`
+      : '';
+
+    const stateIcon = isActive
+      ? '<span class="tool-spinner"></span>'
+      : isCancelled
+      ? '<span class="tool-cancel-icon" title="已中止">✕</span>'
+      : '<span class="tool-done-icon"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg></span>';
+
+    const startedAttr = isActive && tool.startedAt ? ` data-tool-started="${tool.startedAt}"` : '';
+
+    return `<div class="tool-card ${isOpen ? 'open' : ''} ${isActive ? 'running' : ''}" data-tool-key="${AG.escapeHtml(toolKey)}" data-tool-fp="${AG.escapeHtml(getToolFingerprint(tool))}" data-tool-kind="${cat.kind}">
+      <div class="tool-header" tabindex="0" role="button" aria-expanded="${isOpen ? 'true' : 'false'}">
+        ${stateIcon}
+        <span class="tool-cat-badge kind-${cat.kind}">${cat.icon}<span>${cat.label}</span></span>
+        <span class="tool-name">${AG.escapeHtml(tool.name || 'tool')}</span>
+        <span class="tool-summary" title="${AG.escapeHtml(summary)}">${AG.escapeHtml(summary)}</span>
+        ${openFileBtn}
+        ${dur ? `<span class="tool-duration"${startedAttr}>${dur}</span>` : ''}
+        <svg class="tool-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
+      </div>
+      <div class="tool-details"${lazyAttr}>${detailsInner}</div>
+    </div>`;
+  }
+
+  function buildThinkingBlockHtml(block, blockKey, isOpen) {
+    const preview = String(block.text || '').replace(/\s+/g, ' ').slice(0, 72);
+    return `<div class="thinking-card ${isOpen ? 'open' : ''}" data-thinking-key="${AG.escapeHtml(blockKey)}" data-block-key="${AG.escapeHtml(blockKey)}" data-text-len="${(block.text || '').length}">
+      <div class="thinking-header" tabindex="0" role="button" aria-expanded="${isOpen ? 'true' : 'false'}">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 1.98-3A2.5 2.5 0 0 1 9.5 2Z"/><path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-1.98-3A2.5 2.5 0 0 0 14.5 2Z"/></svg>
+        <span class="thinking-title">思考过程</span>
+        <span class="thinking-preview">${AG.escapeHtml(preview)}${(block.text || '').length > 72 ? '…' : ''}</span>
+        <svg class="tool-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
+      </div>
+      <div class="thinking-body">${AG.escapeHtml(block.text || '')}</div>
+    </div>`;
+  }
+
+  function buildAssistantFooterHtml(msg, msgIdx) {
+    if (msg.streaming) return '';
+    const metaParts = [];
+    if (msg.model) metaParts.push(AG.getModelLabel(msg.model));
+    if (msg.duration) metaParts.push(`${msg.duration.toFixed(1)}s`);
+    let usageTitle = '';
+    if (msg.usage) {
+      const u = msg.usage;
+      metaParts.push(`↑${AG.formatNumber(u.input_tokens)} ↓${AG.formatNumber(u.output_tokens)}`);
+      if (u.cache_read_tokens) metaParts.push(`缓存 ${AG.formatNumber(u.cache_read_tokens)}`);
+      if (u.thinking_tokens) metaParts.push(`思考 ${AG.formatNumber(u.thinking_tokens)}`);
+      usageTitle = `输入: ${u.input_tokens || 0} | 缓存读取: ${u.cache_read_tokens || 0} | 输出: ${u.output_tokens || 0} | 思考: ${u.thinking_tokens || 0}`;
+    }
+    const clock = AG.formatClockTime(msg.timestamp);
+    if (clock) metaParts.push(clock);
+
+    return `<div class="msg-footer">
+      <span title="${AG.escapeHtml(usageTitle)}">${AG.escapeHtml(metaParts.join(' · '))}</span>
+      <div class="msg-footer-actions">
+        ${
+          AG.getAssistantPlainMarkdown(msg)
+            ? `<button class="msg-footer-btn" data-copy-msg="${msgIdx}" title="复制 Markdown 回复">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                复制
+              </button>`
+            : ''
+        }
+        <button class="msg-footer-btn" data-regenerate-msg="${msgIdx}" title="重新生成此条回复">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          重新生成
+        </button>
+        <button class="msg-footer-btn" data-fork-msg="${msgIdx}" title="从此处分叉出独立的新对话（保留截至本回合上下文）">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v1a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V9"/><path d="M12 12v3"/></svg>
+          分叉
+        </button>
+        <button class="msg-footer-btn" data-sidechat-ask="${msgIdx}" title="在右侧伴随侧边聊天中基于此回复旁路追问（不打断主对话）">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          侧边追问
+        </button>
+      </div>
+    </div>`;
+  }
+
+  function buildUserAttachmentsHtml(msg) {
+    if (!Array.isArray(msg.attachments) || msg.attachments.length === 0) return '';
+    return `<div class="msg-user-attachments">
+      ${msg.attachments
+        .map((a) => {
+          if (a.isImage && a.previewUrl) {
+            return `<div class="msg-attach-img" data-lightbox-src="${AG.escapeHtml(a.previewUrl)}" data-lightbox-path="${AG.escapeHtml(a.path)}" data-lightbox-name="${AG.escapeHtml(a.name)}" title="点击放大预览：${AG.escapeHtml(a.name)}">
+              <img src="${AG.escapeHtml(a.previewUrl)}" alt="${AG.escapeHtml(a.name)}" />
+              <span>${AG.escapeHtml(a.name)}</span>
+            </div>`;
+          }
+          return `<button class="msg-attach-file" data-preview-path="${AG.escapeHtml(a.path)}" title="点击预览文件：${AG.escapeHtml(a.path)}">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+            <span>${AG.escapeHtml(a.name || a.path.split(/[\\/]/).pop())}</span>
+          </button>`;
+        })
+        .join('')}
+    </div>`;
+  }
+
+  // Group blocks into logical render units with stable keys
+  function groupBlocks(msg) {
+    const blocks = AG.ensureMessageBlocks(msg);
+    const units = [];
+    let i = 0;
+    while (i < blocks.length) {
+      const b = blocks[i];
+      if (b.type === 'tool') {
+        const startIdx = i;
+        const group = [];
+        while (i < blocks.length && blocks[i].type === 'tool') {
+          group.push({ block: blocks[i], idx: i });
+          i++;
+        }
+        units.push({ kind: 'tool-group', key: `${msg.id}-tg${startIdx}`, group });
+      } else if (b.type === 'thinking') {
+        units.push({ kind: 'thinking', key: `${msg.id}-t${i}`, block: b, idx: i });
+        i++;
+      } else if (b.type === 'checkpoint') {
+        units.push({ kind: 'checkpoint', key: `${msg.id}-cp${i}`, block: b, idx: i });
+        i++;
+      } else if (b.type === 'text') {
+        units.push({ kind: 'text', key: `${msg.id}-m${i}`, block: b, idx: i });
+        i++;
+      } else {
+        i++;
+      }
+    }
+    return units;
+  }
+
+  function createElementFromHtml(html) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html.trim();
+    return tpl.content.firstElementChild;
+  }
+
+  function summarizeToolGroupBreakdown(group) {
+    const counts = new Map();
+    for (const { block } of group) {
+      const cat = AG.getToolCategory(block.tool?.name);
+      counts.set(cat.label, (counts.get(cat.label) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([lbl, n]) => `${lbl} ${n}`)
+      .join(' · ');
+  }
+
+  function buildErrorBoxHtml(errorText, msgIdx) {
+    if (!errorText) return '';
+    return `<div class="msg-error">
+      <div class="msg-error-text">${AG.escapeHtml(errorText)}</div>
+      <div class="msg-error-actions">
+        <button class="msg-retry-btn" data-retry-error-msg="${msgIdx}" title="移除报错并重新发送">↻ 重试</button>
+      </div>
+    </div>`;
+  }
+
+  // Granular block-level reconciliation inside a single assistant `.msg-blocks` container.
+  // Never wipes or re-renders already-settled text blocks, thinking blocks, or completed tool cards!
+  async function reconcileAssistantBlocks(blocksEl, conv, msg, shouldAbort) {
+    const units = groupBlocks(msg);
+    const desiredKeys = new Set(units.map((u) => u.key));
+
+    // Remove stale children not in desiredKeys
+    for (const child of Array.from(blocksEl.children)) {
+      if (!desiredKeys.has(child.dataset.blockKey)) {
+        child.remove();
+      }
+    }
+
+    for (let uIdx = 0; uIdx < units.length; uIdx++) {
+      if (shouldAbort && shouldAbort()) return;
+      const unit = units[uIdx];
+      let existing = blocksEl.querySelector(`:scope > [data-block-key="${CSS.escape(unit.key)}"]`);
+
+      if (unit.kind === 'text') {
+        const text = unit.block.text || '';
+        const sig = `${text.length}:${text.slice(-36)}`;
+        if (existing && existing.dataset.textSig === sig) {
+          continue; // Unchanged text block — zero DOM touch!
+        }
+        const isStreamingTail = Boolean(msg.streaming && uIdx === units.length - 1);
+        const mdHtml = text ? await AG.getRenderedMarkdown(text, { cache: !isStreamingTail }) : '';
+        if (!AG.state.activeConv || AG.state.activeConv.id !== conv.id) return;
+        if (shouldAbort && shouldAbort()) return;
+        if (!existing) {
+          existing = document.createElement('div');
+          existing.className = 'markdown-body';
+          existing.dataset.blockKey = unit.key;
+          blocksEl.appendChild(existing);
+        }
+        existing.dataset.textSig = sig;
+        existing.innerHTML = mdHtml;
+      } else if (unit.kind === 'thinking') {
+        const text = unit.block.text || '';
+        const lenStr = String(text.length);
+        if (existing && existing.dataset.textLen === lenStr) {
+          continue; // Unchanged thinking block!
+        }
+        const wasOpen = existing ? existing.classList.contains('open') : false;
+        const nextEl = createElementFromHtml(buildThinkingBlockHtml(unit.block, unit.key, wasOpen));
+        if (existing) existing.replaceWith(nextEl);
+        else blocksEl.appendChild(nextEl);
+      } else if (unit.kind === 'checkpoint') {
+        if (existing) continue;
+        const cpEl = createElementFromHtml(`<div class="checkpoint-divider" data-block-key="${AG.escapeHtml(unit.key)}">
+          <span class="checkpoint-pill">✦ ${AG.escapeHtml(unit.block.text || '上下文已压缩并生成摘要检查点')}</span>
+        </div>`);
+        blocksEl.appendChild(cpEl);
+      } else if (unit.kind === 'tool-group') {
+        const activeCount = unit.group.filter((g) => g.block.tool?.state === 'ACTIVE').length;
+        const defaultShowTools = Boolean(AG.state.settings?.showToolSteps);
+        const canCollapseStack = true;
+        let isNewStack = false;
+        if (!existing) {
+          isNewStack = true;
+          existing = document.createElement('div');
+          existing.className = 'tools-stack';
+          existing.dataset.blockKey = unit.key;
+          if (!defaultShowTools) {
+            existing.classList.add('stack-collapsed');
+          }
+          blocksEl.appendChild(existing);
+        }
+
+        if (!isNewStack && !existing.dataset.userToggled) {
+          existing.classList.toggle('stack-collapsed', !defaultShowTools);
+        }
+
+        // Always render a compact single-line summary bar so tool steps stay cleanly hidden until expanded
+        let barEl = existing.querySelector(':scope > .tool-group-bar');
+        const breakdown = summarizeToolGroupBreakdown(unit.group);
+        const isCollapsed = existing.classList.contains('stack-collapsed');
+        const lastTool = unit.group[unit.group.length - 1]?.block?.tool;
+        const lastSum = lastTool ? AG.summarizeToolParams(lastTool) : '';
+        const lastSnippet = lastSum ? ` · ${lastSum.slice(0, 38)}` : '';
+        const barLabel =
+          activeCount > 0
+            ? `⏳ 正在执行工具 (${unit.group.length} 项${lastSnippet})…`
+            : `🔧 已执行 ${unit.group.length} 个工具步骤（${breakdown}）`;
+        const stackBtnHtml = `<button class="tool-group-toggle stack-btn" data-toggle-stack="1">${isCollapsed ? (activeCount > 0 ? '查看步骤' : `展开 ${unit.group.length} 步`) : '收起步骤'}</button>`;
+        const detailBtnsHtml = unit.group.length >= 2
+          ? `<button class="tool-group-toggle detail-btn" data-toggle-group="expand">全部展开</button>
+              <button class="tool-group-toggle detail-btn" data-toggle-group="collapse">全部折叠</button>`
+          : '';
+        const barSig = `${barLabel}|${canCollapseStack}|${isCollapsed}|${unit.group.length}`;
+        if (!barEl) {
+          barEl = createElementFromHtml(`<div class="tool-group-bar" data-bar-sig="${AG.escapeHtml(barSig)}" data-toggle-stack="1" style="cursor:pointer">
+            <span class="tool-group-label">${AG.escapeHtml(barLabel)}</span>
+            <div class="tool-group-actions">${stackBtnHtml}${detailBtnsHtml}</div>
+          </div>`);
+          existing.prepend(barEl);
+        } else if (barEl.dataset.barSig !== barSig) {
+          barEl.dataset.barSig = barSig;
+          barEl.innerHTML = `<span class="tool-group-label">${AG.escapeHtml(barLabel)}</span>
+            <div class="tool-group-actions">${stackBtnHtml}${detailBtnsHtml}</div>`;
+        }
+
+        // Reconcile each tool card individually so expanded cards & scroll positions stay intact!
+        for (const { block, idx } of unit.group) {
+          const toolKey = `${msg.id}-b${idx}`;
+          const fp = getToolFingerprint(block.tool);
+          const cardEl = existing.querySelector(`:scope > .tool-card[data-tool-key="${CSS.escape(toolKey)}"]`);
+          if (cardEl && cardEl.dataset.toolFp === fp) {
+            continue; // Unchanged tool card — preserve open state, <details>, and scroll!
+          }
+          const wasOpen = cardEl ? cardEl.classList.contains('open') : false;
+          const nextCard = createElementFromHtml(buildToolCardHtml(block.tool, toolKey, wasOpen));
+          if (cardEl) cardEl.replaceWith(nextCard);
+          else existing.appendChild(nextCard);
+        }
+      }
+    }
+  }
+
+  AG.updateChatHeader = function updateChatHeader() {
+    const conv = AG.state.activeConv;
+    AG.els.activeChatTitle.textContent = conv ? conv.title || '新对话' : '新对话';
+    if (conv?.conversationId) {
+      AG.els.activeConvId.style.display = 'inline-block';
+      AG.els.activeConvId.textContent = conv.conversationId.slice(0, 8);
+      AG.els.activeConvId.dataset.fullId = conv.conversationId;
+      AG.els.btnResumeTerminal.style.display = 'inline-flex';
+    } else {
+      AG.els.activeConvId.style.display = 'none';
+      AG.els.btnResumeTerminal.style.display = 'none';
+    }
+
+    let totalIn = 0;
+    let totalOut = 0;
+    let totalCache = 0;
+    let totalThink = 0;
+    if (conv?.messages) {
+      for (const m of conv.messages) {
+        if (m.usage) {
+          totalIn += m.usage.input_tokens || 0;
+          totalOut += m.usage.output_tokens || 0;
+          totalCache += m.usage.cache_read_tokens || 0;
+          totalThink += m.usage.thinking_tokens || 0;
+        }
+      }
+    }
+    if (totalIn || totalOut) {
+      AG.els.sessionUsage.textContent = `Tokens ↑${AG.formatNumber(totalIn)} ↓${AG.formatNumber(totalOut)}`;
+      AG.els.sessionUsage.title = `会话累计 · 输入 ${totalIn.toLocaleString()} / 缓存命中 ${totalCache.toLocaleString()} / 输出 ${totalOut.toLocaleString()} / 思考 ${totalThink.toLocaleString()}`;
+    } else {
+      AG.els.sessionUsage.textContent = '';
+      AG.els.sessionUsage.title = '';
+    }
+    if (typeof AG.updateContextMeter === 'function') {
+      AG.updateContextMeter();
+    }
+  };
+
+  function buildWelcomeHtml() {
+    const recents = (AG.state.settings.recentWorkspaces || []).slice(0, 4);
+    const recentHtml =
+      recents.length > 0
+        ? `<div class="welcome-recents">
+            <span class="welcome-recents-label">快速切换工作区：</span>
+            ${recents
+              .map(
+                (dir) =>
+                  `<button class="welcome-ws-chip" data-welcome-ws="${AG.escapeHtml(dir)}" title="${AG.escapeHtml(dir)}">${AG.escapeHtml(
+                    AG.folderBaseName(dir)
+                  )}</button>`
+              )
+              .join('')}
+          </div>`
+        : '';
+
+    return `
+      <div class="welcome-view">
+        <div class="welcome-emblem">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
+            <circle cx="12" cy="12" r="9" stroke="#818cf8" stroke-width="1.8"/>
+            <path d="M12 5L16.5 16.5L12 13.8L7.5 16.5L12 5Z" fill="#818cf8"/>
+          </svg>
+        </div>
+        <h1>Antigravity Desktop Workbench</h1>
+        <p>多会话并发 · 块级无闪烁流式输出 · 排队自动续发 · 实时 Git Diff & Artifacts 工作台</p>
+        ${recentHtml}
+        <div class="starter-grid">
+          ${AG.STARTER_CARDS.map(
+            (card, i) => `
+            <div class="starter-card" data-starter="${i}" tabindex="0" role="button">
+              <div class="starter-card-title">${AG.escapeHtml(card.title)}</div>
+              <div class="starter-card-desc">${AG.escapeHtml(card.desc)}</div>
+            </div>`
+          ).join('')}
+        </div>
+        <div class="welcome-tips">
+          <span><kbd>/</kbd> 指令与技能</span>
+          <span><kbd>@</kbd> 引用文件</span>
+          <span><kbd>Ctrl+V</kbd> 粘贴截图</span>
+          <span><kbd>Ctrl+J</kbd> 右侧工作台</span>
+        </div>
+      </div>`;
+  }
+
+  AG.renderAllMessages = async function renderAllMessages(autoScroll = true) {
+    const gen = ++AG.state.renderGen;
+    ++AG.state.patchGen;
+    AG.state.isRenderingAll = true;
+    try {
+      const conv = AG.state.activeConv;
+      AG.updateChatHeader();
+
+      if (!conv || !conv.messages || conv.messages.length === 0) {
+        renderedToolMap.clear();
+        AG.els.messagesInner.innerHTML = buildWelcomeHtml();
+        AG.updateScrollBottomButton();
+        return;
+      }
+
+      // Pre-warm markdown cache in parallel so multi-turn conversations render instantaneously
+      const uncachedTexts = [];
+      for (const msg of conv.messages) {
+        if (msg.role !== 'assistant' || msg.streaming) continue;
+        for (const b of AG.ensureMessageBlocks(msg)) {
+          if (b.type === 'text' && b.text && !AG.state.mdCache.has(b.text)) {
+            uncachedTexts.push(b.text);
+          }
+        }
+      }
+      if (uncachedTexts.length > 0) {
+        await Promise.all(uncachedTexts.map((t) => AG.getRenderedMarkdown(t)));
+        if (gen !== AG.state.renderGen) return;
+      }
+
+      renderedToolMap.clear();
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < conv.messages.length; i++) {
+        const msg = conv.messages[i];
+        if (msg.role === 'user') {
+          const rawDisp = msg.displayText ?? msg.text ?? '';
+          const displayText = rawDisp || (msg.attachments?.length ? '（附件消息）' : '');
+          const clock = AG.formatClockTime(msg.timestamp);
+          const row = createElementFromHtml(`
+            <div class="msg-row user" data-msg-id="${AG.escapeHtml(msg.id)}" data-msg-idx="${i}">
+              <div class="msg-user-col">
+                ${buildUserAttachmentsHtml(msg)}
+                <div class="msg-bubble-user">${AG.escapeHtml(displayText)}</div>
+                <div class="msg-user-actions">
+                  ${clock ? `<span class="msg-time-hint">${clock}</span>` : ''}
+                  <button class="msg-footer-btn" data-copy-user="${i}" title="复制消息">复制</button>
+                  <button class="msg-footer-btn" data-edit-user="${i}" title="载入到输入框再次编辑发送">再次编辑</button>
+                </div>
+              </div>
+            </div>`);
+          frag.appendChild(row);
+        } else {
+          const row = createElementFromHtml(`
+            <div class="msg-row assistant" data-msg-id="${AG.escapeHtml(msg.id)}" data-msg-idx="${i}">
+              <div class="msg-avatar">A</div>
+              <div class="msg-assistant-body">
+                <div class="msg-blocks"></div>
+                <div class="msg-subagents-slot"></div>
+                <div class="msg-live-slot"></div>
+                <div class="msg-footer-slot"></div>
+              </div>
+            </div>`);
+          const blocksEl = row.querySelector('.msg-blocks');
+          await reconcileAssistantBlocks(blocksEl, conv, msg, () => gen !== AG.state.renderGen);
+          if (gen !== AG.state.renderGen) return;
+
+          // Compute live/error/footer slots AFTER async markdown reconciliation so state changes during render (e.g. run-done) are never overwritten by stale streamingHtml!
+          const liveEl = row.querySelector('.msg-live-slot');
+          const footerEl = row.querySelector('.msg-footer-slot');
+          const streamingHtml = msg.streaming
+            ? `<div class="streaming-status"><div class="typing-dots"><span></span><span></span><span></span></div><span>${AG.escapeHtml(
+                msg.statusText || '正在生成回复...'
+              )}</span></div>`
+            : '';
+          const errorHtml = buildErrorBoxHtml(msg.error, i);
+          const nextLive = `${streamingHtml}${errorHtml}`;
+          liveEl.dataset.liveSig = nextLive;
+          liveEl.innerHTML = nextLive;
+
+          const nextFooter = buildAssistantFooterHtml(msg, i);
+          footerEl.dataset.footerSig = nextFooter;
+          footerEl.innerHTML = nextFooter;
+
+          frag.appendChild(row);
+        }
+      }
+
+      if (gen !== AG.state.renderGen) return;
+      const shouldStick = autoScroll && isNearBottom();
+      AG.els.messagesInner.innerHTML = '';
+      AG.els.messagesInner.appendChild(frag);
+      AG.state.isRenderingAll = false;
+
+      if (typeof AG.renderChatSubagentsPanel === 'function') {
+        AG.renderChatSubagentsPanel();
+      }
+
+      if (shouldStick) {
+        AG.els.messagesViewport.scrollTop = AG.els.messagesViewport.scrollHeight;
+      }
+      AG.updateScrollBottomButton();
+      if (AG.state.findState.open && AG.state.findState.query) {
+        AG.runFindInChat(false);
+      }
+
+      // Flush any streaming/done patch that arrived while renderAllMessages was in flight
+      const pending = AG.state.pendingPatch;
+      AG.state.pendingPatch = null;
+      if (pending && AG.state.activeConv && AG.state.activeConv.id === pending.conv.id) {
+        await AG.patchAssistantMessage(pending.conv, pending.msg, pending.autoScroll);
+      }
+    } finally {
+      if (gen === AG.state.renderGen) {
+        AG.state.isRenderingAll = false;
+      }
+    }
+  };
+
+  // True block-level granular patch during streaming!
+  AG.patchAssistantMessage = async function patchAssistantMessage(conv, msg, autoScroll = true) {
+    if (!AG.state.activeConv || AG.state.activeConv.id !== conv.id) return;
+
+    // If a full renderAllMessages is currently in-flight, queue this patch instead of cancelling it!
+    if (AG.state.isRenderingAll) {
+      AG.state.pendingPatch = { conv, msg, autoScroll };
+      return;
+    }
+
+    const row = AG.els.messagesInner.querySelector(`.msg-row.assistant[data-msg-id="${CSS.escape(msg.id)}"]`);
+    if (!row) {
+      await AG.renderAllMessages(autoScroll);
+      return;
+    }
+
+    const myPatchGen = ++AG.state.patchGen;
+    const convId = conv.id;
+    const msgIdx = conv.messages.indexOf(msg);
+    const shouldStick = autoScroll && isNearBottom(140);
+    const blocksEl = row.querySelector('.msg-blocks');
+    const liveEl = row.querySelector('.msg-live-slot');
+    const footerEl = row.querySelector('.msg-footer-slot');
+
+    if (blocksEl) {
+      await reconcileAssistantBlocks(
+        blocksEl,
+        conv,
+        msg,
+        () => myPatchGen !== AG.state.patchGen || !AG.state.activeConv || AG.state.activeConv.id !== convId
+      );
+    }
+    if (!AG.state.activeConv || AG.state.activeConv.id !== convId || myPatchGen !== AG.state.patchGen) return;
+
+    if (liveEl) {
+      const streamingHtml = msg.streaming
+        ? `<div class="streaming-status"><div class="typing-dots"><span></span><span></span><span></span></div><span>${AG.escapeHtml(
+            msg.statusText || '正在生成回复...'
+          )}</span></div>`
+        : '';
+      const errorHtml = buildErrorBoxHtml(msg.error, msgIdx);
+      const nextLive = `${streamingHtml}${errorHtml}`;
+      if (liveEl.dataset.liveSig !== nextLive) {
+        liveEl.dataset.liveSig = nextLive;
+        liveEl.innerHTML = nextLive;
+      }
+    }
+    if (footerEl) {
+      const nextFooter = buildAssistantFooterHtml(msg, msgIdx);
+      if (footerEl.dataset.footerSig !== nextFooter) {
+        footerEl.dataset.footerSig = nextFooter;
+        footerEl.innerHTML = nextFooter;
+      }
+    }
+
+    AG.updateChatHeader();
+    if (typeof AG.renderChatSubagentsPanel === 'function') {
+      AG.renderChatSubagentsPanel();
+    }
+
+    if (shouldStick) {
+      AG.els.messagesViewport.scrollTop = AG.els.messagesViewport.scrollHeight;
+    }
+    AG.updateScrollBottomButton();
+  };
+
+  // =========================================================================
+  // In-Chat Live Sub-Agent Feed (.chat-subagents-card inside #messages-inner)
+  // =========================================================================
+  const CSA_STATUS_META = {
+    working: { label: '运行中', cls: 'st-working' },
+    done: { label: '已完成', cls: 'st-done' },
+    waiting: { label: '待命', cls: 'st-waiting' },
+    killed: { label: '已终止', cls: 'st-killed' },
+    stopped: { label: '待命', cls: 'st-stopped' }
+  };
+
+  function cleanSubagentText(raw) {
+    let s = String(raw || '').trim();
+    if (!s) return '';
+    // Strip leading @mention / [done] board tags so the list row reads plainly
+    s = s.replace(/^(?:@[a-z0-9_-]+\s*)+/i, '').replace(/^\[(?:done|wip|blocked|status)\]\s*/i, '');
+    s = s.replace(/`([^`]+)`/g, '$1').replace(/\s+/g, ' ').trim();
+    return s;
+  }
+
+  function getWorkerRowSummary(m) {
+    if (m.status === 'working') {
+      return (
+        cleanSubagentText(m.currentAction) ||
+        cleanSubagentText(m.lastAction) ||
+        cleanSubagentText(m.task) ||
+        '正在执行中…'
+      );
+    }
+    if (m.status === 'done') {
+      return (
+        cleanSubagentText(m.latestOutput) ||
+        cleanSubagentText(m.lastBoardPost?.text) ||
+        cleanSubagentText(m.task) ||
+        '已完成分配任务'
+      );
+    }
+    return (
+      cleanSubagentText(m.task) ||
+      cleanSubagentText(m.latestOutput) ||
+      cleanSubagentText(m.lastBoardPost?.text) ||
+      '等待分配'
+    );
+  }
+
+  function getWorkerExpandedSummary(m) {
+    const outRaw = cleanSubagentText(m.latestOutput) || cleanSubagentText(m.lastBoardPost?.text);
+    const taskRaw = cleanSubagentText(m.task);
+    const actRaw = cleanSubagentText(m.currentAction || m.lastAction);
+    if (m.status === 'working') {
+      if (actRaw && outRaw && !outRaw.includes(actRaw.slice(0, 16))) return `${actRaw} — ${outRaw}`;
+      return actRaw || outRaw || taskRaw || '正在执行中…';
+    }
+    if (outRaw) return outRaw;
+    return taskRaw || actRaw || '暂无更多说明';
+  }
+
+  function buildWorkerLiveHtml(m, workerKey, isExpanded, workspaceHint) {
+    const st = CSA_STATUS_META[m.status] || CSA_STATUS_META.waiting;
+    const rowSummary = getWorkerRowSummary(m);
+
+    let detailHtml = '';
+    if (isExpanded) {
+      const fullSummary = getWorkerExpandedSummary(m);
+      const filesHtml =
+        Array.isArray(m.touchedFiles) && m.touchedFiles.length > 0
+          ? `<div class="csa-files-row">${m.touchedFiles
+              .slice(0, 8)
+              .map(
+                (f) =>
+                  `<button type="button" class="orch-file-chip clickable" data-csa-preview-file="${AG.escapeHtml(f)}" data-csa-workspace="${AG.escapeHtml(workspaceHint)}" title="点击预览或查看 Diff：${AG.escapeHtml(f)}">${AG.escapeHtml(f)}</button>`
+              )
+              .join('')}</div>`
+          : '';
+
+      detailHtml = `<div class="csa-worker-detail-body">
+        <div class="csa-detail-summary">${AG.escapeHtml(fullSummary)}</div>
+        ${filesHtml}
+      </div>`;
+    }
+
+    const statusIconHtml =
+      m.status === 'done'
+        ? '<span class="csa-status-check" aria-hidden="true">✓</span>'
+        : `<span class="orch-status-dot ${st.cls}" aria-hidden="true"></span>`;
+
+    return `
+      <div class="csa-worker-head" data-csa-toggle-worker="${AG.escapeHtml(workerKey)}" tabindex="0" role="button" aria-expanded="${isExpanded ? 'true' : 'false'}">
+        <div class="csa-worker-id">
+          ${statusIconHtml}
+          <span class="csa-worker-name">@${AG.escapeHtml(m.name)}</span>
+          <span class="csa-worker-st ${st.cls}">${st.label}</span>
+        </div>
+        <div class="csa-worker-summary-inline" title="${AG.escapeHtml(rowSummary)}">${AG.escapeHtml(rowSummary)}</div>
+        <span class="csa-chevron" aria-hidden="true">▾</span>
+      </div>
+      ${detailHtml}`;
+  }
+
+  function buildWorkerSteerHtml(m, workerKey, data) {
+    const canSteer = data.mode === 'swarm';
+    const canStop = m.status === 'working' || m.status === 'waiting';
+    const canTranscript = Boolean(m.conversationId && m.hasTranscript);
+    if (!canSteer && !canStop && !canTranscript) return '';
+
+    const savedDraft = AG.state.chatWorkerSteerDrafts.get(workerKey) || '';
+    const steerInputHtml = canSteer
+      ? `<input type="text" class="csa-steer-input" data-csa-steer-key="${AG.escapeHtml(workerKey)}" data-csa-steer-target="${AG.escapeHtml(m.name)}" placeholder="给 @${AG.escapeHtml(m.name)} 发指令…" value="${AG.escapeHtml(savedDraft)}" />
+         <button type="button" class="csa-action-btn primary" data-csa-steer-send="${AG.escapeHtml(m.name)}" data-csa-steer-key="${AG.escapeHtml(workerKey)}">发送</button>`
+      : '';
+    const stopBtnHtml = canStop && canSteer
+      ? `<button type="button" class="csa-action-btn danger" data-csa-stop-worker="${AG.escapeHtml(m.name)}" data-csa-stop-conv="${AG.escapeHtml(m.conversationId || '')}" title="向 @${AG.escapeHtml(m.name)} 发送停止指令并中断其当前执行">停止</button>`
+      : '';
+    const histBtnHtml = canTranscript
+      ? `<button type="button" class="csa-action-btn link" data-orch-worker-id="${AG.escapeHtml(m.conversationId)}" data-orch-worker-name="${AG.escapeHtml(m.name)}" data-orch-worker-role="${AG.escapeHtml(m.role || 'Worker')}" title="打开完整对话历史弹窗">完整历史 ›</button>`
+      : '';
+
+    return `${steerInputHtml}${stopBtnHtml}${histBtnHtml}`;
+  }
+
+  AG.renderChatSubagentsPanel = function renderChatSubagentsPanel() {
+    const conv = AG.state.activeConv;
+    const data = AG.state.orchestrationData;
+    const rows = Array.from(AG.els.messagesInner.querySelectorAll(':scope > .msg-row.assistant'));
+
+    // Choose active streaming assistant turn or latest assistant turn
+    let targetRow = null;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].querySelector('.streaming-status')) {
+        targetRow = rows[i];
+        break;
+      }
+    }
+    if (!targetRow && rows.length > 0) targetRow = rows[rows.length - 1];
+
+    for (const r of rows) {
+      if (r !== targetRow) {
+        const s = r.querySelector('.msg-subagents-slot');
+        if (s && s.innerHTML) s.innerHTML = '';
+      }
+    }
+
+    const workers = data?.active && Array.isArray(data.members)
+      ? data.members.filter((m) => m.role !== 'coordinator')
+      : [];
+    const shouldShow = Boolean(
+      conv &&
+      conv.messages?.length > 0 &&
+      targetRow &&
+      data?.active &&
+      (workers.length > 0 || data.mode === 'swarm' || (data.workflows && data.workflows.length > 0))
+    );
+
+    const slot = targetRow ? targetRow.querySelector('.msg-subagents-slot') : null;
+    if (!shouldShow || !slot) {
+      if (slot && slot.innerHTML) slot.innerHTML = '';
+      if (typeof AG.renderInlineOrchWorkers === 'function') AG.renderInlineOrchWorkers();
+      return false;
+    }
+
+    const nearBot = isNearBottom(140);
+    const collapsed = Boolean(AG.state.chatSubagentsCollapsed);
+    const regularWorkers = workers.filter((m) => !m.isRoleWorker);
+    const countPool = regularWorkers.length > 0 ? regularWorkers : workers;
+    const workingCnt = countPool.filter((m) => m.status === 'working').length;
+    const doneCnt = countPool.filter((m) => m.status === 'done').length;
+    const totalCnt = countPool.length;
+
+    let card = slot.querySelector(':scope > .chat-subagents-card');
+    if (!card) {
+      card = document.createElement('div');
+      card.className = 'chat-subagents-card';
+      card.innerHTML = `
+        <div class="csa-header"></div>
+        <div class="csa-workers-list"></div>`;
+      slot.appendChild(card);
+    }
+
+    const headerEl = card.querySelector(':scope > .csa-header');
+    const listEl = card.querySelector(':scope > .csa-workers-list');
+
+    const countParts = [];
+    if (workingCnt > 0) countParts.push(`${workingCnt} 运行中`);
+    if (doneCnt > 0) countParts.push(`${doneCnt} 已完成`);
+    if (countParts.length === 0 && totalCnt > 0) countParts.push(`${totalCnt} 个子代理`);
+    const summaryLabel = countParts.length > 0 ? ` · ${countParts.join(' / ')}` : '';
+    const headerSig = JSON.stringify([workingCnt, doneCnt, totalCnt, collapsed]);
+    if (headerEl.dataset.headerSig !== headerSig) {
+      headerEl.dataset.headerSig = headerSig;
+      headerEl.innerHTML = `
+        <div class="csa-header-left">
+          <span class="csa-title">⚡ 子代理进展${AG.escapeHtml(summaryLabel)}</span>
+        </div>
+        <div class="csa-header-right">
+          <button type="button" class="csa-hdr-btn" data-csa-open-inspector="1" title="在右侧工作台查看编排全景与协作板">全景</button>
+          <button type="button" class="csa-hdr-btn" data-csa-toggle-all="1">${collapsed ? '展开' : '收起'}</button>
+        </div>`;
+    }
+
+    card.classList.toggle('collapsed', collapsed);
+    listEl.style.display = collapsed ? 'none' : 'flex';
+
+    if (!collapsed) {
+      if (workers.length === 0) {
+        if (!listEl.querySelector('.csa-empty-hint')) {
+          listEl.innerHTML = '<div class="csa-empty-hint">协调者正在拆解任务并召唤子 Agent，请稍候…</div>';
+        }
+      } else {
+        const emptyHint = listEl.querySelector('.csa-empty-hint');
+        if (emptyHint) emptyHint.remove();
+
+        const desiredKeys = new Set();
+        for (const m of workers) {
+          const workerKey = `${conv.id}::${m.name}`;
+          desiredKeys.add(workerKey);
+          const isExpanded = AG.state.expandedChatWorkers.has(workerKey);
+          const wsHint = m.workspace || conv.cwd || AG.state.settings.cwd || '';
+
+          let wEl = listEl.querySelector(`:scope > .csa-worker-card[data-csa-worker-key="${CSS.escape(workerKey)}"]`);
+          if (!wEl) {
+            wEl = document.createElement('div');
+            wEl.dataset.csaWorkerKey = workerKey;
+            wEl.innerHTML = '<div class="csa-worker-live"></div><div class="csa-worker-steer"></div>';
+            listEl.appendChild(wEl);
+          }
+
+          const stCls = (CSA_STATUS_META[m.status] || CSA_STATUS_META.waiting).cls;
+          wEl.className = `csa-worker-card ${stCls}${isExpanded ? ' expanded' : ''}`;
+
+          const liveWrap = wEl.querySelector(':scope > .csa-worker-live');
+          const steerWrap = wEl.querySelector(':scope > .csa-worker-steer');
+
+          const liveSig = JSON.stringify([
+            m.status, m.task,
+            m.currentAction || m.lastAction, m.latestOutput,
+            m.lastBoardPost?.text, m.touchedFiles,
+            isExpanded, wsHint
+          ]);
+          if (liveWrap.dataset.liveSig !== liveSig) {
+            liveWrap.dataset.liveSig = liveSig;
+            liveWrap.innerHTML = buildWorkerLiveHtml(m, workerKey, isExpanded, wsHint);
+          }
+
+          const steerSig = JSON.stringify([isExpanded, data.mode, m.status, m.conversationId, m.hasTranscript]);
+          const activeInp = steerWrap.querySelector('.csa-steer-input');
+          const inputFocused = Boolean(activeInp && document.activeElement === activeInp);
+          if (!isExpanded) {
+            if (steerWrap.dataset.steerSig !== 'collapsed') {
+              steerWrap.dataset.steerSig = 'collapsed';
+              steerWrap.innerHTML = '';
+              steerWrap.style.display = 'none';
+            }
+          } else if (steerWrap.dataset.steerSig !== steerSig) {
+            if (inputFocused) {
+              // Keep existing <input> intact while user is typing!
+              const stopBtn = steerWrap.querySelector('[data-csa-stop-worker]');
+              if (stopBtn) stopBtn.style.display = (m.status === 'working' || m.status === 'waiting') ? 'inline-flex' : 'none';
+            } else {
+              steerWrap.dataset.steerSig = steerSig;
+              const steerHtml = buildWorkerSteerHtml(m, workerKey, data, conv);
+              steerWrap.innerHTML = steerHtml;
+              steerWrap.style.display = steerHtml ? 'flex' : 'none';
+            }
+          }
+        }
+
+        // Remove stale worker cards no longer present
+        for (const child of Array.from(listEl.children)) {
+          if (child.dataset.csaWorkerKey && !desiredKeys.has(child.dataset.csaWorkerKey)) {
+            child.remove();
+          }
+        }
+      }
+    }
+
+    if (nearBot) {
+      AG.els.messagesViewport.scrollTop = AG.els.messagesViewport.scrollHeight;
+    }
+    if (typeof AG.renderInlineOrchWorkers === 'function') AG.renderInlineOrchWorkers();
+    return true;
+  };
+
+  // In-Conversation Find (Ctrl+F)
+  AG.clearFindHighlights = function clearFindHighlights() {
+    AG.els.messagesInner.querySelectorAll('mark.find-highlight').forEach((mark) => {
+      const parent = mark.parentNode;
+      if (parent) {
+        parent.replaceChild(document.createTextNode(mark.textContent || ''), mark);
+        parent.normalize();
+      }
+    });
+    AG.state.findState.matches = [];
+    AG.state.findState.current = -1;
+    AG.els.findCount.textContent = '0 / 0';
+  };
+
+  AG.runFindInChat = function runFindInChat(scrollToFirst = true) {
+    AG.clearFindHighlights();
+    const query = (AG.els.findInput.value || '').trim();
+    AG.state.findState.query = query;
+    if (!query) return;
+
+    const lowerQ = query.toLowerCase();
+
+    // Hydrate lazy .tool-details ONLY for tool cards whose output/params actually match the query
+    AG.els.messagesInner.querySelectorAll('.tool-card').forEach((cardEl) => {
+      const detailsEl = cardEl.querySelector(':scope > .tool-details[data-lazy="1"]');
+      if (!detailsEl) return;
+      const tool = renderedToolMap.get(cardEl.dataset.toolKey);
+      if (!tool) return;
+      const outMatch = typeof tool.output === 'string' && tool.output.toLowerCase().includes(lowerQ);
+      let paramMatch = false;
+      if (!outMatch && tool.parameters) {
+        try {
+          const pStr = typeof tool.parameters === 'string' ? tool.parameters : JSON.stringify(tool.parameters);
+          paramMatch = pStr.toLowerCase().includes(lowerQ);
+        } catch {}
+      }
+      if (outMatch || paramMatch) {
+        AG.ensureToolDetailsPopulated(cardEl);
+      }
+    });
+
+    const targets = AG.els.messagesInner.querySelectorAll('.msg-bubble-user, .markdown-body, .thinking-body, .tool-summary, .tool-details');
+    const matches = [];
+
+    for (const root of targets) {
+      if (root.classList.contains('tool-details') && root.dataset.lazy === '1') continue;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      const textNodes = [];
+      let node;
+      while ((node = walker.nextNode())) {
+        if (node.nodeValue && node.nodeValue.toLowerCase().includes(lowerQ)) {
+          textNodes.push(node);
+        }
+      }
+      for (const tn of textNodes) {
+        const val = tn.nodeValue;
+        const lowerVal = val.toLowerCase();
+        const frag = document.createDocumentFragment();
+        let lastIdx = 0;
+        let idx = lowerVal.indexOf(lowerQ, lastIdx);
+        while (idx !== -1) {
+          if (idx > lastIdx) {
+            frag.appendChild(document.createTextNode(val.slice(lastIdx, idx)));
+          }
+          const mark = document.createElement('mark');
+          mark.className = 'find-highlight';
+          mark.textContent = val.slice(idx, idx + query.length);
+          frag.appendChild(mark);
+          matches.push(mark);
+          lastIdx = idx + query.length;
+          idx = lowerVal.indexOf(lowerQ, lastIdx);
+        }
+        if (lastIdx < val.length) {
+          frag.appendChild(document.createTextNode(val.slice(lastIdx)));
+        }
+        tn.parentNode.replaceChild(frag, tn);
+      }
+    }
+
+    AG.state.findState.matches = matches;
+    if (matches.length > 0) {
+      AG.state.findState.current = 0;
+      AG.highlightActiveFindMatch(scrollToFirst);
+    } else {
+      AG.els.findCount.textContent = '0 / 0';
+    }
+  };
+
+  function revealFoldedMatchAncestors(markEl) {
+    if (!markEl) return;
+    const thinkingCard = markEl.closest('.thinking-card');
+    if (thinkingCard && !thinkingCard.classList.contains('open')) {
+      thinkingCard.classList.add('open');
+      const hdr = thinkingCard.querySelector(':scope > .thinking-header');
+      if (hdr) hdr.setAttribute('aria-expanded', 'true');
+    }
+    const toolCard = markEl.closest('.tool-card');
+    if (toolCard) {
+      AG.ensureToolDetailsPopulated(toolCard);
+      if (!toolCard.classList.contains('open')) {
+        toolCard.classList.add('open');
+        const hdr = toolCard.querySelector(':scope > .tool-header');
+        if (hdr) hdr.setAttribute('aria-expanded', 'true');
+      }
+    }
+    const stack = markEl.closest('.tools-stack');
+    if (stack && stack.classList.contains('stack-collapsed')) {
+      stack.classList.remove('stack-collapsed');
+      stack.dataset.userToggled = '1';
+      const btn = stack.querySelector(':scope > .tool-group-bar .stack-btn');
+      if (btn) btn.textContent = '收起步骤';
+    }
+  }
+
+  AG.highlightActiveFindMatch = function highlightActiveFindMatch(scroll = true) {
+    const fs = AG.state.findState;
+    fs.matches.forEach((m) => m.classList.remove('active'));
+    if (fs.matches.length === 0) {
+      AG.els.findCount.textContent = '0 / 0';
+      return;
+    }
+    if (fs.current < 0) fs.current = fs.matches.length - 1;
+    if (fs.current >= fs.matches.length) fs.current = 0;
+    const active = fs.matches[fs.current];
+    revealFoldedMatchAncestors(active);
+    active.classList.add('active');
+    AG.els.findCount.textContent = `${fs.current + 1} / ${fs.matches.length}`;
+    if (scroll) {
+      active.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  };
+
+  AG.openFindBar = function openFindBar() {
+    AG.state.findState.open = true;
+    AG.els.findBar.style.display = 'flex';
+    AG.els.findInput.focus();
+    AG.els.findInput.select();
+    if (AG.els.findInput.value.trim()) {
+      AG.runFindInChat(true);
+    }
+  };
+
+  AG.closeFindBar = function closeFindBar() {
+    AG.state.findState.open = false;
+    AG.els.findBar.style.display = 'none';
+    AG.clearFindHighlights();
+  };
+})();

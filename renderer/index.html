@@ -1,0 +1,870 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: file: blob:; font-src 'self' data:;" />
+  <title>Antigravity Desktop</title>
+  <link rel="stylesheet" href="../node_modules/highlight.js/styles/github-dark-dimmed.min.css" id="hljs-theme-dark" />
+  <link rel="stylesheet" href="../node_modules/highlight.js/styles/github.min.css" id="hljs-theme-light" disabled />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Custom Title Bar -->
+    <header class="titlebar">
+      <div class="titlebar-left">
+        <button class="icon-btn" id="btn-toggle-sidebar" title="收起/展开侧边栏 (Ctrl+B)" aria-label="收起或展开侧边栏">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+        </button>
+        <div class="brand">
+          <svg class="brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none">
+            <circle cx="12" cy="12" r="9" stroke="url(#agGrad)" stroke-width="2"/>
+            <path d="M12 5L16.5 16.5L12 13.8L7.5 16.5L12 5Z" fill="url(#agGrad)"/>
+            <defs>
+              <linearGradient id="agGrad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#818cf8"/>
+                <stop offset="1" stop-color="#38bdf8"/>
+              </linearGradient>
+            </defs>
+          </svg>
+          <span class="brand-name">Antigravity</span>
+          <span class="brand-badge">Workbench</span>
+        </div>
+      </div>
+
+      <div class="titlebar-center">
+        <div class="workspace-menu-anchor">
+          <button class="workspace-pill" id="btn-workspace" title="管理当前工作区目录">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            <span id="workspace-label">加载中...</span>
+            <span class="workspace-git-branch" id="workspace-git-branch" style="display:none"></span>
+            <span class="workspace-extra-count" id="workspace-extra-count" style="display:none"></span>
+            <svg class="workspace-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+
+          <!-- Workspace Quick Switcher Popover -->
+          <div class="popover-menu" id="workspace-popover" style="display:none">
+            <div class="popover-section">
+              <div class="popover-label">当前工作区 (支持直接粘贴路径回车切换)</div>
+              <div class="wp-path-row">
+                <input type="text" id="wp-path-input" class="wp-path-input" placeholder="输入或粘贴目录路径..." />
+                <button class="popover-action-btn compact" id="wp-path-apply">前往</button>
+              </div>
+              <div class="popover-quick-actions">
+                <button class="popover-action-btn" id="wp-open-explorer" title="在资源管理器中打开">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                  资源管理器
+                </button>
+                <button class="popover-action-btn" id="wp-open-terminal" title="在终端中打开当前目录">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                  打开终端
+                </button>
+                <button class="popover-action-btn primary" id="wp-browse-dir" title="选择新工作区目录">
+                  浏览文件夹…
+                </button>
+              </div>
+            </div>
+            <div class="popover-section">
+              <div class="popover-label-row">
+                <span class="popover-label">附加目录 (--add-dir)</span>
+                <button class="popover-link-btn" id="wp-add-extra-dir">+ 添加目录</button>
+              </div>
+              <div class="wp-extra-dirs" id="wp-extra-dirs"></div>
+            </div>
+            <div class="popover-section">
+              <div class="popover-label">最近工作区</div>
+              <div class="wp-recent-list" id="wp-recent-list"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="titlebar-right">
+        <button class="icon-btn mobile-remote-btn" id="btn-mobile-remote" title="手机远程遥控与扫码配对" aria-label="手机远程遥控与扫码配对">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+          <span class="mobile-live-dot" id="mobile-live-dot" style="display:none"></span>
+          <span class="mobile-client-count" id="mobile-client-count" style="display:none">0</span>
+        </button>
+        <button class="topbar-chip-btn sidechat-toggle-btn" id="btn-toggle-sidechat" title="打开/关闭侧边聊天 (Ctrl+Shift+L)" aria-label="打开或关闭侧边聊天">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>侧边聊</span>
+          <span class="sidechat-live-dot" id="sidechat-live-dot" style="display:none"></span>
+        </button>
+        <button class="icon-btn" id="btn-toggle-inspector" title="打开/关闭右侧工作台面板 (Ctrl+J)" aria-label="打开或关闭右侧工作台面板">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-shortcuts" title="快捷键说明 (Ctrl+/)" aria-label="快捷键说明">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-theme" title="切换浅色/深色主题" aria-label="切换浅色或深色主题">
+          <svg id="icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:none"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+          <svg id="icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-settings" title="设置 (Ctrl+,)" aria-label="打开设置">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+        <div class="win-controls">
+          <button class="win-btn" id="win-min" title="最小化" aria-label="最小化窗口">
+            <svg width="12" height="12" viewBox="0 0 12 12"><rect x="1" y="5.5" width="10" height="1" fill="currentColor"/></svg>
+          </button>
+          <button class="win-btn" id="win-max" title="最大化/还原" aria-label="最大化或还原窗口">
+            <svg id="icon-win-max" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="1.5" y="1.5" width="9" height="9" rx="1"/></svg>
+            <svg id="icon-win-restore" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" style="display:none"><rect x="1.5" y="3.5" width="7" height="7" rx="1"/><path d="M3.5 3.5V2a.5.5 0 0 1 .5-.5h6a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-.5.5H8.5"/></svg>
+          </button>
+          <button class="win-btn win-close" id="win-close" title="关闭" aria-label="关闭窗口">
+            <svg width="12" height="12" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.3"><line x1="2" y1="2" x2="10" y2="10"/><line x1="10" y1="2" x2="2" y2="10"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Body -->
+    <div class="workspace-body">
+      <!-- Sidebar -->
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-top">
+          <button class="btn-new-chat" id="btn-new-chat">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            <span>新建对话</span>
+            <kbd>Ctrl+N</kbd>
+          </button>
+          <div class="search-box">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input type="text" id="search-input" placeholder="搜索历史对话..." aria-label="搜索历史对话" />
+            <button class="search-clear-btn" id="btn-clear-search" style="display:none" title="清空搜索" aria-label="清空搜索">&times;</button>
+          </div>
+          <div class="sidebar-filters" id="sidebar-filters">
+            <button class="filter-tab active" data-filter="all">全部</button>
+            <button class="filter-tab" data-filter="workspace" title="仅看当前工作区目录下的对话">当前目录</button>
+            <button class="filter-tab" data-filter="running">运行中 <span class="filter-count" id="running-count-badge" style="display:none">0</span></button>
+            <button class="filter-tab" data-filter="pinned">置顶</button>
+            <button class="filter-batch-btn" id="btn-batch-convs" title="批量多选清理历史对话">批量</button>
+          </div>
+        </div>
+
+        <div class="conv-list" id="conv-list"></div>
+
+        <!-- Batch Conversation Delete Bar -->
+        <div class="sidebar-batch-bar" id="sidebar-batch-bar" style="display:none">
+          <button class="insp-mini-btn" id="btn-batch-select-all">全选</button>
+          <button class="insp-mini-btn del" id="btn-batch-delete">删除 (0)</button>
+          <button class="insp-mini-btn" id="btn-batch-cancel">取消</button>
+        </div>
+
+        <!-- Bottom-Left Quota Card & Detail Popover -->
+        <div class="sidebar-quota-wrap" id="sidebar-quota-wrap">
+          <div class="quota-popover" id="quota-popover" style="display:none"></div>
+          <div class="quota-card" id="quota-card" role="button" tabindex="0" title="点击查看完整模型额度与重置时间">
+            <div class="quota-card-head">
+              <span class="quota-group-title" id="quota-group-title">额度加载中…</span>
+              <div class="quota-head-right">
+                <span class="quota-credits-chip" id="quota-credits-chip" style="display:none"></span>
+                <button class="quota-refresh-btn" id="btn-refresh-quota" title="刷新当前额度" aria-label="刷新当前额度">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="quota-bars" id="quota-bars">
+              <div class="quota-bar-row">
+                <span class="quota-bar-lbl">5h</span>
+                <div class="quota-track"><div class="quota-fill" style="width:0%"></div></div>
+                <span class="quota-bar-val">--</span>
+              </div>
+              <div class="quota-bar-row">
+                <span class="quota-bar-lbl">周</span>
+                <div class="quota-track"><div class="quota-fill" style="width:0%"></div></div>
+                <span class="quota-bar-val">--</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="sidebar-footer">
+          <div class="cli-status" id="cli-status" title="Antigravity CLI 状态">
+            <span class="status-dot"></span>
+            <span class="status-text" id="cli-status-text">agy 就绪</span>
+          </div>
+          <button class="icon-btn" id="btn-refresh-history" title="刷新 CLI 历史对话" aria-label="刷新 CLI 历史对话">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Resizer between Sidebar & Chat -->
+      <div class="panel-resizer" id="sidebar-resizer" title="拖拽调整侧边栏宽度"></div>
+
+      <!-- Main Chat Area -->
+      <main class="chat-main" id="chat-main">
+        <!-- Drop overlay -->
+        <div class="drop-overlay" id="drop-overlay">
+          <div class="drop-overlay-card">
+            <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <div>松开以附加文件到对话上下文</div>
+          </div>
+        </div>
+
+        <!-- Chat Header Strip -->
+        <div class="chat-topbar" id="chat-topbar">
+          <div class="chat-title-wrap">
+            <span class="chat-title" id="active-chat-title" title="双击重命名对话">新对话</span>
+            <span class="conv-id-chip" id="active-conv-id" style="display:none" title="点击复制会话 ID"></span>
+          </div>
+          <div class="chat-topbar-actions">
+            <span class="usage-summary" id="session-usage"></span>
+            <button class="topbar-chip-btn" id="btn-resume-terminal" style="display:none" title="在终端中以 agy -r <id> 接管此会话">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              <span>终端续聊</span>
+            </button>
+            <button class="icon-btn" id="btn-find-in-chat" title="在当前对话中搜索 (Ctrl+F)" aria-label="在当前对话中搜索">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            </button>
+            <button class="icon-btn" id="btn-export-md" title="导出当前对话为 Markdown" aria-label="导出当前对话为 Markdown">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- In-chat Find Bar -->
+        <div class="find-bar" id="find-bar" style="display:none">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="text" id="find-input" placeholder="在当前对话中查找关键词..." aria-label="在当前对话中查找关键词" />
+          <span class="find-count" id="find-count">0 / 0</span>
+          <button class="icon-btn" id="btn-find-prev" title="上一处 (Shift+Enter)" aria-label="上一处匹配">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>
+          </button>
+          <button class="icon-btn" id="btn-find-next" title="下一处 (Enter)" aria-label="下一处匹配">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <button class="icon-btn" id="btn-find-close" title="关闭搜索 (Esc)" aria-label="关闭搜索">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+
+        <!-- Scrollable Message Feed -->
+        <div class="messages-viewport" id="messages-viewport">
+          <div class="messages-inner" id="messages-inner"></div>
+        </div>
+
+        <!-- Floating Composer -->
+        <div class="composer-wrap">
+          <!-- Floating Scroll to Bottom Button (always anchored cleanly above queue & composer) -->
+          <button class="scroll-bottom-btn" id="btn-scroll-bottom" style="display:none" title="回到底部">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
+            <span>回到底部</span>
+          </button>
+
+          <!-- Slash command menu -->
+          <div class="autocomplete-menu" id="slash-menu" style="display:none"></div>
+          <!-- @ File mention menu -->
+          <div class="autocomplete-menu" id="mention-menu" style="display:none"></div>
+
+          <!-- Queued Follow-up Messages Banner -->
+          <div class="queue-banner" id="queue-banner" style="display:none"></div>
+
+          <!-- Inline Live Sub-Agents Activity Digest (shows what each Swarm/Subagent worker is doing) -->
+          <div class="orch-live-workers" id="orch-live-workers" style="display:none"></div>
+
+          <!-- Customizable Quick Prompt Chips Strip -->
+          <div class="composer-quick-chips" id="composer-quick-chips"></div>
+
+          <div class="composer-card" id="composer-card">
+            <!-- Orchestration Mode Status Banner -->
+            <div class="orch-mode-banner" id="orch-mode-banner" style="display:none">
+              <span class="orch-mode-dot"></span>
+              <span class="orch-mode-text" id="orch-mode-text">编排模式：首条消息自动触发 /swarm</span>
+              <div class="orch-worker-pick" title="选择编排模式中派发 Worker 使用的执行模型">
+                <span class="orch-worker-lbl">执行模型</span>
+                <select id="orch-worker-model-select" class="orch-worker-select"></select>
+              </div>
+              <div class="orch-banner-actions">
+                <button class="orch-banner-btn primary" id="btn-orch-preset-nh" title="一键应用推荐双模型组合：主模型 Neon + 执行模型 Hydrogen">Neon+Hydrogen</button>
+                <button class="orch-banner-btn" id="btn-orch-open-panel" title="在右侧打开编排拓扑面板">面板</button>
+                <button class="orch-banner-close" id="btn-orch-exit" title="退出编排模式（恢复普通问答）">&times;</button>
+              </div>
+            </div>
+
+            <!-- Attached files & pasted images -->
+            <div class="attachments-bar" id="attachments-bar" style="display:none"></div>
+
+            <textarea
+              id="prompt-input"
+              rows="1"
+              placeholder="输入消息 · / 指令与技能 · @ 文件 · Ctrl+V 粘贴截图或文件"
+            ></textarea>
+
+            <div class="composer-toolbar">
+              <div class="toolbar-left">
+                <!-- Grouped Searchable Model Picker -->
+                <div class="model-picker-anchor">
+                  <button class="model-picker-btn" id="btn-model-picker" title="切换模型 (支持分组搜索与收藏)">
+                    <span class="model-picker-dot"></span>
+                    <span id="model-picker-label">选择模型</span>
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+                  <div class="model-picker-popover" id="model-picker-popover" style="display:none">
+                    <div class="mp-search-row">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                      <input type="text" id="model-picker-search" placeholder="搜索模型名称或 ID..." />
+                    </div>
+                    <div class="mp-list" id="model-picker-list"></div>
+                  </div>
+                </div>
+
+                <select id="mode-select" class="compact-select mode-select" title="执行模式 (--mode)">
+                  <option value="">默认模式</option>
+                  <option value="accept-edits">Accept Edits</option>
+                  <option value="plan">Plan 规划</option>
+                  <option value="auto">Auto 自动</option>
+                </select>
+                <select id="effort-select" class="compact-select effort-select" title="思考强度 (--effort)">
+                  <option value="">默认思考</option>
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                  <option value="xhigh">XHigh</option>
+                  <option value="max">Max</option>
+                </select>
+                <button class="pill-toggle" id="btn-skip-perm" title="免确认自动执行工具 (--dangerously-skip-permissions)">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                  <span>免确认</span>
+                </button>
+                <button class="pill-toggle" id="btn-sandbox" title="启用终端沙箱 (--sandbox)">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                  <span>沙箱</span>
+                </button>
+                <button class="pill-toggle orch-toggle" id="btn-orch-mode" title="开启多智能体编排模式（自动触发 /swarm 蜂群协作并打开编排面板）">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/><line x1="10.5" y1="7.5" x2="6.5" y2="16.5"/><line x1="13.5" y1="7.5" x2="17.5" y2="16.5"/><line x1="8" y1="19" x2="16" y2="19"/></svg>
+                  <span>编排</span>
+                </button>
+                <button class="icon-btn" id="btn-attach" title="附加文件引用" aria-label="附加文件引用">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                </button>
+              </div>
+              <div class="toolbar-right">
+                <span class="run-timer-badge" id="run-timer-badge" style="display:none">0.0s</span>
+                <!-- Context Window Usage Indicator (left of Send/Stop button) -->
+                <div class="context-meter-anchor">
+                  <button class="context-meter-btn level-ok" id="btn-context-meter" title="当前上下文占用 · 点击查看详情" aria-label="查看当前上下文占用">
+                    <svg class="ctx-ring" width="16" height="16" viewBox="0 0 20 20">
+                      <circle class="ctx-ring-bg" cx="10" cy="10" r="7" fill="none" stroke-width="2.4" />
+                      <circle class="ctx-ring-fg" id="ctx-ring-fg" cx="10" cy="10" r="7" fill="none" stroke-width="2.4" stroke-dasharray="43.98" stroke-dashoffset="43.98" stroke-linecap="round" transform="rotate(-90 10 10)" />
+                    </svg>
+                    <span class="ctx-pct-text" id="ctx-pct-text">0%</span>
+                  </button>
+                  <div class="context-popover" id="context-popover" style="display:none"></div>
+                </div>
+                <button class="btn-stop" id="btn-stop" style="display:none" title="停止当前对话生成 (Esc)" aria-label="停止当前对话生成">
+                  <svg width="11" height="11" viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" rx="1.5" fill="currentColor"/></svg>
+                  <span>停止</span>
+                </button>
+                <button class="btn-send" id="btn-send" title="发送消息（运行中点击则加入排队）" aria-label="发送消息">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                  <span class="btn-send-label" id="btn-send-label" style="display:none">排队</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <!-- Resizer between Chat & Right Inspector -->
+      <div class="panel-resizer" id="inspector-resizer" style="display:none" title="拖拽调整右侧工作台宽度"></div>
+
+      <!-- Right Workbench Inspector Drawer (Ctrl+J) -->
+      <aside class="inspector-panel" id="inspector-panel" style="display:none">
+        <div class="inspector-header">
+          <div class="inspector-tabs" id="inspector-tabs">
+            <button class="inspector-tab active" data-tab="files">变更文件</button>
+            <button class="inspector-tab" data-tab="artifacts">Artifacts</button>
+            <button class="inspector-tab" data-tab="orchestration">编排<span class="insp-tab-badge" id="insp-orch-badge" style="display:none"></span></button>
+            <button class="inspector-tab" data-tab="cli">工具箱</button>
+          </div>
+          <div class="inspector-header-actions">
+            <button class="icon-btn" id="btn-refresh-inspector" title="刷新工作台数据" aria-label="刷新工作台数据">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
+            <button class="icon-btn" id="btn-close-inspector" title="收起右侧面板 (Ctrl+J)" aria-label="收起右侧面板">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="inspector-body" id="inspector-body"></div>
+      </aside>
+
+      <!-- Resizer between Chat & Side Chat -->
+      <div class="panel-resizer" id="sidechat-resizer" style="display:none" title="拖拽调整侧边聊天宽度"></div>
+
+      <!-- Right In-App Companion Side Chat Drawer (Ctrl+Shift+L) -->
+      <aside class="sidechat-panel" id="sidechat-panel" style="display:none" aria-label="侧边聊天">
+        <div class="sidechat-header">
+          <div class="sidechat-header-top">
+            <div class="sidechat-title-row">
+              <span class="sidechat-title">💬 侧边聊天</span>
+              <div class="sidechat-scope-pills" id="sidechat-scope-pills" role="tablist" aria-label="侧边聊天作用域">
+                <button type="button" class="sc-scope-pill active" data-sc-scope="conv" role="tab" aria-selected="true">当前旁路</button>
+                <button type="button" class="sc-scope-pill" data-sc-scope="global" role="tab" aria-selected="false">全局独立</button>
+              </div>
+            </div>
+            <div class="sidechat-header-actions">
+              <button type="button" class="insp-mini-btn" id="btn-sidechat-clear" title="清空当前侧边聊天并重新开始">清空重开</button>
+              <button type="button" class="icon-btn" id="btn-sidechat-close" title="关闭侧边聊天 (Esc)" aria-label="关闭侧边聊天">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="sidechat-controls-row">
+            <label class="sc-ctx-toggle" title="自动摘录主对话近期要点，不打断主队列、不污染主历史">
+              <input type="checkbox" id="sidechat-attach-ctx" checked />
+              <span>🔗 带入主对话上下文</span>
+            </label>
+            <select id="sidechat-model-select" class="sc-model-select" aria-label="选择侧边聊天模型" title="侧边聊天独立模型（不影响主对话模型）">
+              <option value="">跟随主模型</option>
+            </select>
+          </div>
+          <div class="sc-ctx-hint">自动摘录主对话近期要点，不打断主队列、不污染主历史</div>
+        </div>
+
+        <div class="sidechat-quote-bar" id="sidechat-quote-bar" style="display:none">
+          <div class="sc-quote-body">
+            <span class="sc-quote-label">引用追问</span>
+            <div class="sc-quote-text" id="sidechat-quote-text"></div>
+          </div>
+          <button type="button" class="icon-btn sc-quote-clear" id="btn-sidechat-clear-quote" title="取消引用" aria-label="取消引用">&times;</button>
+        </div>
+
+        <div class="sidechat-feed" id="sidechat-feed"></div>
+
+        <div class="sidechat-composer">
+          <textarea id="sidechat-input" rows="1" placeholder="旁路提问 · Enter 发送 · Shift+Enter 换行（不中断主对话）" aria-label="侧边聊天输入框"></textarea>
+          <div class="sidechat-composer-bar">
+            <span class="sidechat-run-hint" id="sidechat-run-hint"></span>
+            <div class="sidechat-composer-btns">
+              <button type="button" class="btn-stop" id="btn-sidechat-stop" style="display:none" title="停止侧边聊天生成" aria-label="停止侧边聊天生成">
+                <svg width="10" height="10" viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" rx="1.5" fill="currentColor"/></svg>
+                <span>停止</span>
+              </button>
+              <button type="button" class="btn-send sc-send-btn" id="btn-sidechat-send" title="发送旁路提问 (Enter)" aria-label="发送旁路提问">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop" id="settings-modal" role="dialog" aria-modal="true" aria-label="设置" style="display:none">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>设置</h2>
+        <button class="icon-btn" id="btn-close-settings" aria-label="关闭设置">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label>默认工作区目录 (cwd)</label>
+          <div class="input-row">
+            <input type="text" id="set-cwd" />
+            <button class="btn-secondary" id="btn-pick-cwd">浏览...</button>
+          </div>
+          <div class="recent-chips" id="recent-workspaces"></div>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label>默认模型</label>
+            <div class="input-row">
+              <select id="set-model"></select>
+              <button class="btn-secondary" id="btn-refresh-models" title="重新从 agy 获取模型列表">刷新</button>
+            </div>
+          </div>
+          <div class="form-group">
+            <label>思考强度 (Effort)</label>
+            <select id="set-effort">
+              <option value="">跟随模型默认</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="xhigh">XHigh</option>
+              <option value="max">Max</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-group">
+            <label>执行模式 (--mode)</label>
+            <select id="set-mode">
+              <option value="">默认模式</option>
+              <option value="accept-edits">accept-edits (自动接受编辑)</option>
+              <option value="plan">plan (仅规划)</option>
+              <option value="auto">auto (自动执行，需沙箱支持)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>发送快捷键</label>
+            <select id="set-send-key">
+              <option value="enter">Enter 发送 / Shift+Enter 换行</option>
+              <option value="ctrl-enter">Ctrl+Enter 发送 / Enter 换行</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="switch-list">
+          <label class="switch-row">
+            <div>
+              <div class="switch-title">免确认执行工具 (--dangerously-skip-permissions)</div>
+              <div class="switch-desc">桌面端非交互模式推荐开启，避免工具调用因等待终端确认而中断</div>
+            </div>
+            <input type="checkbox" id="set-skip-perm" />
+          </label>
+          <label class="switch-row">
+            <div>
+              <div class="switch-title">启用终端沙箱 (--sandbox)</div>
+              <div class="switch-desc">在受限沙箱环境中运行代理执行的终端命令</div>
+            </div>
+            <input type="checkbox" id="set-sandbox" />
+          </label>
+          <label class="switch-row">
+            <div>
+              <div class="switch-title">后台任务完成时发送桌面通知</div>
+              <div class="switch-desc">窗口未聚焦且长任务完成时弹出系统通知提醒</div>
+            </div>
+            <input type="checkbox" id="set-notify" />
+          </label>
+          <label class="switch-row">
+            <div>
+              <div class="switch-title">关闭窗口时最小化到系统托盘</div>
+              <div class="switch-desc">点右上角关闭时驻留后台托盘，保持手机远程连接与隧道不断开</div>
+            </div>
+            <input type="checkbox" id="set-minimize-tray" />
+          </label>
+          <label class="switch-row">
+            <div>
+              <div class="switch-title">开机自动启动并静默驻留托盘</div>
+              <div class="switch-desc">登录 Windows 时自动在后台启动桥接服务，手机随时可连</div>
+            </div>
+            <input type="checkbox" id="set-launch-login" />
+          </label>
+          <label class="switch-row">
+            <div>
+              <div class="switch-title">默认展开工具执行步骤</div>
+              <div class="switch-desc">关闭时工具调用默认折叠为单行摘要，点击随时可展开查看细节</div>
+            </div>
+            <input type="checkbox" id="set-show-tools" />
+          </label>
+        </div>
+
+        <div class="form-group">
+          <div class="popover-label-row">
+            <label>自定义 Prompt 模板</label>
+            <button type="button" class="popover-link-btn" id="btn-open-templates">管理模板库 →</button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>Antigravity CLI 可执行路径 (留空自动检测)</label>
+          <input type="text" id="set-agy-path" placeholder="例如 C:\Users\<用户名>\AppData\Local\agy\bin\agy.exe" />
+          <div class="form-hint" id="set-cli-diag"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" id="btn-cancel-settings">取消</button>
+        <button class="btn-primary" id="btn-save-settings">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- File / Diff / Artifact Preview Modal -->
+  <div class="modal-backdrop" id="preview-modal" role="dialog" aria-modal="true" aria-labelledby="preview-title" style="display:none">
+    <div class="modal-card modal-card-lg">
+      <div class="modal-header">
+        <div class="preview-header-title">
+          <h2 id="preview-title">文件预览</h2>
+          <span class="preview-subtitle" id="preview-subtitle"></span>
+        </div>
+        <div class="preview-header-actions">
+          <button class="btn-secondary compact-btn" id="btn-preview-copy" style="display:none">复制内容</button>
+          <button class="btn-secondary compact-btn" id="btn-preview-reveal" style="display:none">定位文件</button>
+          <button class="btn-secondary compact-btn" id="btn-preview-open" style="display:none">外部打开</button>
+          <button class="icon-btn" id="btn-close-preview" aria-label="关闭预览">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="modal-body preview-modal-body" id="preview-body"></div>
+    </div>
+  </div>
+
+  <!-- Custom Prompt Templates Manager Modal -->
+  <div class="modal-backdrop" id="templates-modal" role="dialog" aria-modal="true" aria-label="Prompt 模板库" style="display:none">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>Prompt 模板库</h2>
+        <button class="icon-btn" id="btn-close-templates" aria-label="关闭模板库">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="tpl-list" id="tpl-list"></div>
+        <div class="tpl-add-box">
+          <div class="popover-label">新增模板（可在输入框按 `/` 快速调用）</div>
+          <div class="form-grid">
+            <input type="text" id="tpl-new-name" placeholder="模板名称（如：性能优化）" />
+            <input type="text" id="tpl-new-desc" placeholder="简短描述（可选）" />
+          </div>
+          <textarea id="tpl-new-prompt" rows="3" placeholder="模板 Prompt 内容..."></textarea>
+          <div style="display:flex;justify-content:flex-end">
+            <button class="btn-primary compact-btn" id="btn-add-template">+ 添加模板</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-primary" id="btn-done-templates">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Image Lightbox Modal -->
+  <div class="modal-backdrop lightbox-backdrop" id="lightbox-modal" role="dialog" aria-modal="true" aria-labelledby="lightbox-caption" style="display:none">
+    <div class="lightbox-card">
+      <div class="lightbox-toolbar">
+        <span id="lightbox-caption">图片预览</span>
+        <div class="lightbox-actions">
+          <button class="btn-secondary compact-btn" id="btn-lightbox-reveal">定位文件</button>
+          <button class="icon-btn" id="btn-close-lightbox" title="关闭 (Esc)" aria-label="关闭图片预览">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="lightbox-stage">
+        <img id="lightbox-img" src="" alt="Preview" />
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom Confirm Modal -->
+  <div class="modal-backdrop" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" style="display:none">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <h2 id="confirm-title">确认操作</h2>
+        <button class="icon-btn" id="btn-close-confirm" aria-label="关闭确认弹窗">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p class="confirm-message" id="confirm-message"></p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" id="btn-confirm-cancel">取消</button>
+        <button class="btn-danger" id="btn-confirm-ok">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Keyboard Shortcuts Modal -->
+  <div class="modal-backdrop" id="shortcuts-modal" role="dialog" aria-modal="true" aria-label="快捷键与输入技巧" style="display:none">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <h2>快捷键与输入技巧</h2>
+        <button class="icon-btn" id="btn-close-shortcuts" aria-label="关闭快捷键说明">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="shortcut-list">
+          <div class="shortcut-row"><span>新建对话（不中断后台任务）</span><kbd>Ctrl + N</kbd></div>
+          <div class="shortcut-row"><span>打开全局命令面板 / 跨会话全文搜索</span><kbd>Ctrl + K</kbd></div>
+          <div class="shortcut-row"><span>在当前对话内查找关键词</span><kbd>Ctrl + F</kbd></div>
+          <div class="shortcut-row"><span>收起 / 展开左侧边栏</span><kbd>Ctrl + B</kbd></div>
+          <div class="shortcut-row"><span>打开 / 收起右侧工作台面板</span><kbd>Ctrl + J</kbd></div>
+          <div class="shortcut-row"><span>打开 / 收起右侧伴随侧边聊天</span><kbd>Ctrl + Shift + L</kbd></div>
+          <div class="shortcut-row"><span>打开设置</span><kbd>Ctrl + ,</kbd></div>
+          <div class="shortcut-row"><span>打开快捷键说明</span><kbd>Ctrl + /</kbd></div>
+          <div class="shortcut-row"><span>关闭弹窗 / 双击停止当前生成</span><kbd>Esc</kbd></div>
+          <div class="shortcut-row"><span>调用斜杠指令、本地 Skills 与模板</span><kbd>/</kbd></div>
+          <div class="shortcut-row"><span>自动补全引用当前工作区文件</span><kbd>@</kbd></div>
+          <div class="shortcut-row"><span>粘贴截图或资源管理器复制的文件</span><kbd>Ctrl + V</kbd></div>
+          <div class="shortcut-row"><span>翻阅历史发送过的提示词</span><kbd>↑ / ↓</kbd></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-primary" id="btn-ok-shortcuts">知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Global Command Palette & Cross-Conversation Full-Text Search (Ctrl+K) -->
+  <div class="modal-backdrop cmd-palette-backdrop" id="cmd-palette-modal" role="dialog" aria-modal="true" aria-label="全局命令面板与全文搜索" style="display:none">
+    <div class="cmd-palette-card">
+      <div class="cmd-palette-head">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input type="text" id="cmd-palette-input" placeholder="搜索所有历史对话内容、切换工作区、切换模型或执行快捷指令…" autocomplete="off" aria-label="命令面板搜索" />
+        <kbd class="cmd-esc-kbd">Esc</kbd>
+      </div>
+      <div class="cmd-palette-list" id="cmd-palette-list"></div>
+      <div class="cmd-palette-foot">
+        <span id="cmd-palette-hint">↑↓ 选择 · Enter 执行 · 支持跨会话正文全文检索</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Mobile Remote Control & QR Pairing Modal -->
+  <div class="modal-backdrop" id="mobile-modal" role="dialog" aria-modal="true" aria-label="手机远程遥控" style="display:none">
+    <div class="modal-card modal-card-mobile">
+      <div class="modal-header">
+        <div class="mob-header-title">
+          <h2>手机远程遥控</h2>
+          <span class="mob-status-badge" id="mob-status-badge">未启动</span>
+        </div>
+        <button class="icon-btn" id="btn-close-mobile" aria-label="关闭手机远程遥控">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="switch-list">
+          <label class="switch-row">
+            <div>
+              <div class="switch-title">开启手机遥控桥接服务</div>
+              <div class="switch-desc">允许局域网或穿透地址下的安卓 App / 手机浏览器与本机双向实时同步对话</div>
+            </div>
+            <input type="checkbox" id="mob-enabled" />
+          </label>
+          <div class="mob-tunnel-row">
+            <div class="mob-tunnel-info">
+              <div class="mob-tunnel-title-line">
+                <span class="switch-title">一键公网隧道 (Cloudflare HTTPS)</span>
+                <span class="mob-tunnel-pill" id="mob-tunnel-pill">未开启</span>
+              </div>
+              <div class="switch-desc" id="mob-tunnel-desc">人在外面用 4G/5G 时开启，免注册自动生成加密公网链接并更新下方二维码</div>
+            </div>
+            <button class="btn-primary compact-btn" id="btn-mob-tunnel">开启公网隧道</button>
+          </div>
+        </div>
+
+        <div class="mob-pair-grid">
+          <div class="mob-qr-panel">
+            <div class="mob-qr-tabs" id="mob-qr-tabs">
+              <button class="mob-qr-tab active" data-qr-tab="pair">扫码配对连接</button>
+              <button class="mob-qr-tab" data-qr-tab="apk">扫码下载 APK</button>
+            </div>
+            <div class="mob-qr-box" id="mob-qr-box"></div>
+            <div class="mob-qr-caption" id="mob-qr-caption">使用手机扫码即可直连或自动导入配对码</div>
+          </div>
+
+          <div class="mob-info-panel">
+            <div class="form-group">
+              <label>连接地址（切换网卡 IP 或公网穿透）</label>
+              <select id="mob-addr-select"></select>
+            </div>
+
+            <div class="form-group">
+              <label>一键配对链接（复制到安卓 App 或手机浏览器）</label>
+              <div class="input-row">
+                <input type="text" id="mob-pair-url" readonly />
+                <button class="btn-secondary compact-btn" id="btn-mob-copy-url">复制</button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>安全配对码 (Token)</label>
+              <div class="input-row">
+                <input type="text" id="mob-token-display" readonly />
+                <button class="btn-secondary compact-btn" id="btn-mob-copy-token">复制</button>
+                <button class="btn-secondary compact-btn" id="btn-mob-reset-token" title="作废旧配对码并断开所有已连接手机">重置</button>
+              </div>
+            </div>
+
+            <div class="mob-apk-bar">
+              <span id="mob-apk-info">安卓 APK 检测中…</span>
+              <button class="popover-link-btn" id="btn-mob-reveal-apk" style="display:none">打开 APK 目录</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="mob-cfg-section">
+          <div class="form-grid">
+            <div class="form-group">
+              <label>监听端口</label>
+              <input type="text" id="mob-port" placeholder="3789" />
+            </div>
+            <div class="form-group">
+              <label>公网 / Tailscale / 固定隧道域名（可选，填后免重扫）</label>
+              <input type="text" id="mob-public-url" placeholder="例如 https://my-pc.ts.net 或 https://pc1.yourdomain.com" />
+            </div>
+          </div>
+          <div class="form-group" style="margin-top:8px">
+            <label>Cloudflare 固定隧道 Token（可选 · 配合固定域名实现重启桌面端永不换地址）</label>
+            <input type="password" id="mob-tunnel-token" placeholder="在 Cloudflare Zero Trust 创建 Named Tunnel 后粘贴 Token（留空则使用免注册临时隧道）" autocomplete="off" />
+          </div>
+          <label class="switch-row" style="margin-top:8px">
+            <div>
+              <div class="switch-title">启动桌面端时自动开启公网隧道</div>
+              <div class="switch-desc">搭配固定域名隧道使用时，重启电脑端无需手动再点开启或重新扫码</div>
+            </div>
+            <input type="checkbox" id="mob-auto-tunnel" />
+          </label>
+          <div class="mob-cfg-foot">
+            <span class="form-hint">提示：若同 Wi-Fi 手机无法连接，请检查 Windows 防火墙是否放行此端口。无窗口后台运行可执行 start-mobile-bridge.bat。</span>
+            <button class="btn-primary compact-btn" id="btn-mob-save-cfg">应用网络配置</button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>已连接的手机设备</label>
+          <div class="mob-clients-list" id="mob-clients-list"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-primary" id="btn-done-mobile">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom Quick Prompt Chips Manager Modal -->
+  <div class="modal-backdrop" id="quick-chips-modal" role="dialog" aria-modal="true" aria-label="自定义快捷指令条" style="display:none">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>自定义快捷指令条</h2>
+        <button class="icon-btn" id="btn-close-quick-chips" aria-label="关闭快捷指令设置">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="tpl-list" id="qc-list"></div>
+        <div class="tpl-add-box">
+          <div class="popover-label">添加快捷按钮（点击直接发送，若以空格结尾则填入输入框；与手机端同步）</div>
+          <div class="form-grid">
+            <input type="text" id="qc-new-label" placeholder="按钮名称（如：跑测试）" maxlength="24" />
+            <input type="text" id="qc-new-prompt" placeholder="指令或 Prompt 内容..." maxlength="500" />
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <button class="btn-secondary compact-btn" id="btn-reset-quick-chips" type="button">恢复默认</button>
+            <button class="btn-primary compact-btn" id="btn-add-quick-chip" type="button">+ 添加快捷指令</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-primary" id="btn-done-quick-chips">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast-container" id="toast-container"></div>
+
+  <!-- Modular Renderer Scripts -->
+  <script src="js/state.js"></script>
+  <script src="js/markdown.js"></script>
+  <script src="js/messages.js"></script>
+  <script src="js/inspector.js"></script>
+  <script src="js/sidebar.js"></script>
+  <script src="js/composer.js"></script>
+  <script src="js/modals.js"></script>
+  <script src="js/sidechat.js"></script>
+  <script src="js/main.js"></script>
+</body>
+</html>
