@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, nativeImage, Notification, Tray, Menu, clipboard, powerMonitor } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, nativeImage, Notification, Tray, Menu, clipboard, powerMonitor, safeStorage, net } = require('electron');
 const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -34,6 +34,7 @@ const {
 const { StorageManager } = require('./storage');
 const { MobileBridgeServer } = require('./mobile-bridge');
 const { SideChatManager } = require('./side-chat');
+const { AccountManager } = require('./account-manager');
 
 let mainWindow = null;
 let tray = null;
@@ -41,6 +42,7 @@ let isQuitting = false;
 let trayHintShown = false;
 const runner = new AgyRunner();
 const storage = new StorageManager();
+let accountManager = null;
 let mobileBridge = null;
 let sideChatManager = null;
 let cachedModels = null;
@@ -240,6 +242,58 @@ function openTerminalInDir(dirPath, agyResumeId = null, customAgyPath = '') {
   }
 }
 
+function openTerminalForAgyLogin(customAgyPath = '') {
+  const agyBin = findAgyBinary(customAgyPath);
+  const cwd = os.homedir();
+  if (process.platform === 'win32') {
+    const psCmd = `Write-Host '请在弹出的浏览器中完成 Google 账号登录，登录成功后可关闭此窗口并回到 Antigravity Desktop 点击「检测并导入」。' -ForegroundColor Cyan; & '${agyBin.replace(/'/g, "''")}'`;
+    const wt = spawn('wt.exe', ['-d', cwd, 'powershell.exe', '-NoExit', '-Command', psCmd], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false
+    });
+    wt.on('error', () => {
+      spawn('cmd.exe', ['/c', 'start', '""', 'powershell.exe', '-NoExit', '-Command', psCmd], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+      }).unref();
+    });
+    wt.unref();
+  } else if (process.platform === 'darwin') {
+    const cmd = `'${agyBin.replace(/'/g, "'\\''")}'`;
+    spawn('osascript', ['-e', `tell application "Terminal" to do script "${cmd.replace(/"/g, '\\"')}"`], {
+      detached: true,
+      stdio: 'ignore'
+    }).unref();
+  } else {
+    spawn('x-terminal-emulator', ['-e', agyBin], { detached: true, stdio: 'ignore' }).unref();
+  }
+}
+
+function getAccountManager() {
+  if (accountManager) return accountManager;
+  accountManager = new AccountManager({
+    dataDir: storage.dataDir,
+    crypto: {
+      isAvailable: () => {
+        try {
+          return app.isReady() && safeStorage.isEncryptionAvailable();
+        } catch {
+          return false;
+        }
+      },
+      encrypt: (str) => safeStorage.encryptString(String(str || '')).toString('base64'),
+      decrypt: (b64) => safeStorage.decryptString(Buffer.from(String(b64 || ''), 'base64'))
+    },
+    fetchImpl: (...args) => (typeof net?.fetch === 'function' ? net.fetch(...args) : fetch(...args)),
+    fetchQuota: (customPath) => fetchQuotaStatus(customPath),
+    getCustomAgyPath: () => storage.getSettings().customAgyPath,
+    getRunningCount: () => runner?.activeProcesses?.size || 0
+  });
+  return accountManager;
+}
+
 function showAndFocusMainWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) {
     createWindow(false);
@@ -427,6 +481,7 @@ function getDesktopDenyPreviewRoots() {
   return [
     storage.stateFile,
     storage.convsDir,
+    path.join(storage.dataDir, 'accounts.json'),
     path.join(os.homedir(), '.ssh'),
     path.join(os.homedir(), '.gnupg'),
     path.join(os.homedir(), '.aws'),
@@ -563,7 +618,119 @@ ipcMain.handle('cli:diagnostics', async (_e, cwd) => {
 
 ipcMain.handle('quota:get', async () => {
   const settings = storage.getSettings();
-  return await fetchQuotaStatus(settings.customAgyPath);
+  const res = await fetchQuotaStatus(settings.customAgyPath);
+  if (res && res.ok) {
+    getAccountManager()
+      .recordActiveQuota(res)
+      .catch(() => {});
+  }
+  return res;
+});
+
+// Account switching & Refresh Token (RT) login IPC
+ipcMain.handle('accounts:get-state', async () => {
+  return await getAccountManager().getState();
+});
+
+ipcMain.handle('accounts:import-current', async (_e, opts) => {
+  return await getAccountManager().importCurrentAccount(opts || {});
+});
+
+ipcMain.handle('accounts:add-rt', async (_e, opts) => {
+  return await getAccountManager().addAccountsFromInput(opts || {});
+});
+
+ipcMain.handle('accounts:login-rt', async (_e, opts) => {
+  const res = await getAccountManager().loginWithRefreshToken(opts || {});
+  if (res && res.ok) {
+    refreshCliMetadataAsync(storage.getSettings().customAgyPath).catch(() => {});
+  }
+  return res;
+});
+
+ipcMain.handle('accounts:switch', async (_e, payload) => {
+  const p = payload && typeof payload === 'object' ? payload : { accountId: payload };
+  const res = await getAccountManager().switchAccount(p.accountId, {
+    verify: p.verify !== false,
+    rollbackOnFail: p.rollbackOnFail !== false,
+    force: Boolean(p.force)
+  });
+  if (res && res.ok) {
+    refreshCliMetadataAsync(storage.getSettings().customAgyPath).catch(() => {});
+  }
+  return res;
+});
+
+ipcMain.handle('accounts:update', async (_e, { accountId, patch }) => {
+  return await getAccountManager().updateAccountMeta(accountId, patch || {});
+});
+
+ipcMain.handle('accounts:delete', async (_e, accountId) => {
+  return await getAccountManager().deleteAccount(accountId);
+});
+
+ipcMain.handle('accounts:logout', async (_e, opts) => {
+  return await getAccountManager().logoutCurrent(opts || {});
+});
+
+ipcMain.handle('accounts:copy-rt', (_e, accountId) => {
+  const rt = getAccountManager().getRawRefreshToken(accountId);
+  if (!rt) return { ok: false, error: '该账号未保存 Refresh Token' };
+  clipboard.writeText(rt);
+  return { ok: true };
+});
+
+ipcMain.handle('accounts:export', async () => {
+  const payload = getAccountManager().exportBackupPayload();
+  if (!payload.accounts.length) {
+    return { ok: false, error: '当前没有可导出的已保存账号' };
+  }
+  const dateTag = new Date().toISOString().slice(0, 10);
+  const res = await dialog.showSaveDialog(mainWindow, {
+    title: '导出账号 RT 备份 (请妥善保管)',
+    defaultPath: path.join(os.homedir(), 'Desktop', `antigravity-accounts-${dateTag}.json`),
+    filters: [{ name: 'JSON 备份文件', extensions: ['json'] }]
+  });
+  if (res.canceled || !res.filePath) return { ok: false, canceled: true };
+  fs.writeFileSync(res.filePath, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
+  return { ok: true, filePath: res.filePath, count: payload.accounts.length };
+});
+
+ipcMain.handle('accounts:import-file', async () => {
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: '选择账号 RT 备份或文本文件',
+    defaultPath: path.join(os.homedir(), 'Desktop'),
+    properties: ['openFile'],
+    filters: [
+      { name: '账号文件 (*.json, *.txt)', extensions: ['json', 'txt'] },
+      { name: '所有文件', extensions: ['*'] }
+    ]
+  });
+  if (res.canceled || !res.filePaths.length) return { ok: false, canceled: true };
+  const filePath = res.filePaths[0];
+  let content = '';
+  try {
+    content = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    return { ok: false, error: `读取文件失败：${err.message}` };
+  }
+  return await getAccountManager().addAccountsFromInput({ input: content });
+});
+
+ipcMain.handle('accounts:launch-oauth', async (_e, opts) => {
+  const p = opts && typeof opts === 'object' ? opts : {};
+  const logoutRes = await getAccountManager().logoutCurrent({
+    force: Boolean(p.force),
+    autoBackup: true,
+    autoBackupNew: true
+  });
+  if (!logoutRes.ok) return logoutRes;
+  openTerminalForAgyLogin(storage.getSettings().customAgyPath);
+  return {
+    ok: true,
+    autoBackedUp: Boolean(logoutRes.autoBackedUp),
+    state: logoutRes.state
+  };
 });
 
 // Git & Artifacts & File Preview for Workbench Inspector

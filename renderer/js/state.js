@@ -118,6 +118,14 @@
     quota: null,
     quotaLoading: false,
     lastQuotaFetchAt: 0,
+    // Accounts & RT Login state
+    accountsState: null,
+    accountsLoading: false,
+    accountsBusy: false,
+    accountsModalTab: 'list', // 'list' | 'rt' | 'batch'
+    accountsSearch: '',
+    editingAccountId: '',
+    rtInputMasked: false,
     // Mobile remote bridge state
     mobileStatus: null,
     mobileQrTab: 'pair',
@@ -151,6 +159,8 @@
     wpAddExtraDir: $('wp-add-extra-dir'),
     wpExtraDirs: $('wp-extra-dirs'),
     wpRecentList: $('wp-recent-list'),
+    btnAccounts: $('btn-accounts'),
+    accountLiveDot: $('account-live-dot'),
     btnMobileRemote: $('btn-mobile-remote'),
     mobileLiveDot: $('mobile-live-dot'),
     mobileClientCount: $('mobile-client-count'),
@@ -178,6 +188,14 @@
     btnBatchCancel: $('btn-batch-cancel'),
     runningCountBadge: $('running-count-badge'),
     convList: $('conv-list'),
+    sidebarAccountWrap: $('sidebar-account-wrap'),
+    accountPopover: $('account-popover'),
+    accountCard: $('account-card'),
+    accountAvatar: $('account-avatar'),
+    accountCardName: $('account-card-name'),
+    accountCardSub: $('account-card-sub'),
+    accountCountBadge: $('account-count-badge'),
+    btnQuickRtLogin: $('btn-quick-rt-login'),
     sidebarQuotaWrap: $('sidebar-quota-wrap'),
     quotaPopover: $('quota-popover'),
     quotaCard: $('quota-card'),
@@ -277,6 +295,7 @@
     setMinimizeTray: $('set-minimize-tray'),
     setLaunchLogin: $('set-launch-login'),
     setShowTools: $('set-show-tools'),
+    btnOpenAccountsFromSettings: $('btn-open-accounts-from-settings'),
     btnOpenTemplates: $('btn-open-templates'),
     setAgyPath: $('set-agy-path'),
     setCliDiag: $('set-cli-diag'),
@@ -347,6 +366,37 @@
     qcNewPrompt: $('qc-new-prompt'),
     btnAddQuickChip: $('btn-add-quick-chip'),
     btnResetQuickChips: $('btn-reset-quick-chips'),
+    accountsModal: $('accounts-modal'),
+    accEncBadge: $('acc-enc-badge'),
+    btnCloseAccounts: $('btn-close-accounts'),
+    btnDoneAccounts: $('btn-done-accounts'),
+    accCurrentBanner: $('acc-current-banner'),
+    accModalTabs: $('acc-modal-tabs'),
+    accTabCount: $('acc-tab-count'),
+    accPaneList: $('acc-pane-list'),
+    accPaneRt: $('acc-pane-rt'),
+    accPaneBatch: $('acc-pane-batch'),
+    accSearchWrap: $('acc-search-wrap'),
+    accSearchInput: $('acc-search-input'),
+    btnAccImportCurrent: $('btn-acc-import-current'),
+    btnAccExport: $('btn-acc-export'),
+    accList: $('acc-list'),
+    accRtInput: $('acc-rt-input'),
+    btnAccRtToggleMask: $('btn-acc-rt-toggle-mask'),
+    accRtLabel: $('acc-rt-label'),
+    accRtEmail: $('acc-rt-email'),
+    accRtAuthMethod: $('acc-rt-auth-method'),
+    accRtVerify: $('acc-rt-verify'),
+    accRtFeedback: $('acc-rt-feedback'),
+    btnAccRtSave: $('btn-acc-rt-save'),
+    btnAccRtLogin: $('btn-acc-rt-login'),
+    accBatchInput: $('acc-batch-input'),
+    btnAccImportFile: $('btn-acc-import-file'),
+    accBatchFeedback: $('acc-batch-feedback'),
+    btnAccBatchImport: $('btn-acc-batch-import'),
+    btnAccLaunchOauth: $('btn-acc-launch-oauth'),
+    btnAccDetectOauth: $('btn-acc-detect-oauth'),
+    accModalFootHint: $('acc-modal-foot-hint'),
     toastContainer: $('toast-container')
   };
 
@@ -400,6 +450,7 @@
   AG.closeAllPopovers = function closeAllPopovers(except = '') {
     if (except !== 'workspace' && typeof AG.closeWorkspacePopover === 'function') AG.closeWorkspacePopover();
     if (except !== 'model' && typeof AG.closeModelPicker === 'function') AG.closeModelPicker();
+    if (except !== 'account' && typeof AG.closeAccountPopover === 'function') AG.closeAccountPopover();
     if (except !== 'quota' && typeof AG.closeQuotaPopover === 'function') AG.closeQuotaPopover();
     if (except !== 'context' && typeof AG.closeContextPopover === 'function') AG.closeContextPopover();
   };

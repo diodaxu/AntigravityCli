@@ -578,6 +578,9 @@
       const res = await AG.api.getQuotaStatus();
       AG.state.quota = res;
       AG.state.lastQuotaFetchAt = Date.now();
+      if (res && res.ok && AG.els.accountsModal?.style.display === 'flex') {
+        AG.refreshAccountsState?.(true);
+      }
     } catch (err) {
       AG.state.quota = { ok: false, error: err?.message || '查询失败' };
     } finally {

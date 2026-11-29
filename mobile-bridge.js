@@ -1553,6 +1553,7 @@ class MobileBridgeServer {
     return [
       this.storage.stateFile,
       this.storage.convsDir,
+      path.join(this.storage.dataDir, 'accounts.json'),
       path.join(os.homedir(), '.ssh'),
       path.join(os.homedir(), '.gnupg'),
       path.join(os.homedir(), '.aws'),

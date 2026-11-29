@@ -35,6 +35,21 @@ contextBridge.exposeInMainWorld('antigravityAPI', {
   getCliDiagnostics: (cwd) => ipcRenderer.invoke('cli:diagnostics', cwd),
   getQuotaStatus: () => ipcRenderer.invoke('quota:get'),
 
+  // Account Switching & RT Login
+  getAccountsState: () => ipcRenderer.invoke('accounts:get-state'),
+  importCurrentAccount: (opts) => ipcRenderer.invoke('accounts:import-current', opts),
+  addAccountsFromRt: (opts) => ipcRenderer.invoke('accounts:add-rt', opts),
+  loginWithRt: (opts) => ipcRenderer.invoke('accounts:login-rt', opts),
+  switchAccount: (accountId, opts) =>
+    ipcRenderer.invoke('accounts:switch', typeof accountId === 'object' && accountId !== null ? accountId : { accountId, ...(opts || {}) }),
+  updateAccountMeta: (accountId, patch) => ipcRenderer.invoke('accounts:update', { accountId, patch }),
+  deleteAccount: (accountId) => ipcRenderer.invoke('accounts:delete', accountId),
+  logoutCurrentAccount: (opts) => ipcRenderer.invoke('accounts:logout', opts),
+  copyAccountRt: (accountId) => ipcRenderer.invoke('accounts:copy-rt', accountId),
+  exportAccountsBackup: () => ipcRenderer.invoke('accounts:export'),
+  importAccountsFile: () => ipcRenderer.invoke('accounts:import-file'),
+  launchOAuthLogin: (opts) => ipcRenderer.invoke('accounts:launch-oauth', opts),
+
   // Workbench Inspector (Git, Artifacts, Orchestration, File Preview)
   getGitStatus: (cwd) => ipcRenderer.invoke('git:status', cwd),
   getGitDiff: (cwd, file) => ipcRenderer.invoke('git:diff', { cwd, file }),

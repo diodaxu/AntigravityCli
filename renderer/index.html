@@ -81,6 +81,10 @@
       </div>
 
       <div class="titlebar-right">
+        <button class="icon-btn account-titlebar-btn" id="btn-accounts" title="账号切换与 RT 登录" aria-label="账号切换与 RT 登录">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+          <span class="account-live-dot" id="account-live-dot" style="display:none"></span>
+        </button>
         <button class="icon-btn mobile-remote-btn" id="btn-mobile-remote" title="手机远程遥控与扫码配对" aria-label="手机远程遥控与扫码配对">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
           <span class="mobile-live-dot" id="mobile-live-dot" style="display:none"></span>
@@ -150,6 +154,24 @@
           <button class="insp-mini-btn" id="btn-batch-select-all">全选</button>
           <button class="insp-mini-btn del" id="btn-batch-delete">删除 (0)</button>
           <button class="insp-mini-btn" id="btn-batch-cancel">取消</button>
+        </div>
+
+        <!-- Bottom-Left Account Switcher Card & Quick Switch Popover -->
+        <div class="sidebar-account-wrap" id="sidebar-account-wrap">
+          <div class="account-popover" id="account-popover" style="display:none"></div>
+          <div class="account-card" id="account-card" role="button" tabindex="0" title="点击快速切换账号或使用 RT 登录">
+            <div class="account-avatar" id="account-avatar">?</div>
+            <div class="account-card-info">
+              <div class="account-card-name" id="account-card-name">账号检测中…</div>
+              <div class="account-card-sub" id="account-card-sub">点击切换或 RT 登录</div>
+            </div>
+            <div class="account-card-right">
+              <span class="account-count-badge" id="account-count-badge" style="display:none">0</span>
+              <button class="account-add-btn" id="btn-quick-rt-login" title="RT 登录 / 添加账号" aria-label="RT 登录或添加账号">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              </button>
+            </div>
+          </div>
         </div>
 
         <!-- Bottom-Left Quota Card & Detail Popover -->
@@ -560,6 +582,13 @@
 
         <div class="form-group">
           <div class="popover-label-row">
+            <label>账号切换与 RT 登录</label>
+            <button type="button" class="popover-link-btn" id="btn-open-accounts-from-settings">管理账号 →</button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <div class="popover-label-row">
             <label>自定义 Prompt 模板</label>
             <button type="button" class="popover-link-btn" id="btn-open-templates">管理模板库 →</button>
           </div>
@@ -853,6 +882,143 @@
     </div>
   </div>
 
+  <!-- Accounts Switcher & RT Login Modal -->
+  <div class="modal-backdrop" id="accounts-modal" role="dialog" aria-modal="true" aria-label="账号切换与 RT 登录" style="display:none">
+    <div class="modal-card modal-card-accounts">
+      <div class="modal-header">
+        <div class="acc-header-title">
+          <h2>账号切换与 RT 登录</h2>
+          <span class="acc-enc-badge" id="acc-enc-badge" style="display:none">本地加密存储</span>
+        </div>
+        <button class="icon-btn" id="btn-close-accounts" aria-label="关闭账号管理">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body acc-modal-body">
+        <!-- Current OS Keyring Live Status Banner -->
+        <div class="acc-current-banner" id="acc-current-banner"></div>
+
+        <!-- Tabs -->
+        <div class="acc-tabs" id="acc-modal-tabs" role="tablist">
+          <button type="button" class="acc-tab active" data-acc-tab="list" role="tab" aria-selected="true">
+            已保存账号 <span class="acc-tab-count" id="acc-tab-count">0</span>
+          </button>
+          <button type="button" class="acc-tab" data-acc-tab="rt" role="tab" aria-selected="false">
+            🔑 RT 登录
+          </button>
+          <button type="button" class="acc-tab" data-acc-tab="batch" role="tab" aria-selected="false">
+            批量导入 / OAuth
+          </button>
+        </div>
+
+        <!-- Tab 1: Saved Accounts List -->
+        <div class="acc-tab-pane" id="acc-pane-list">
+          <div class="acc-toolbar">
+            <div class="acc-search-wrap" id="acc-search-wrap">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input type="text" id="acc-search-input" placeholder="筛选备注、邮箱或账号类型…" />
+            </div>
+            <div class="acc-toolbar-actions">
+              <button type="button" class="btn-secondary compact-btn" id="btn-acc-import-current" title="将当前系统已登录的 CLI 账号保存到账号库">导入当前账号</button>
+              <button type="button" class="btn-secondary compact-btn" id="btn-acc-export" title="将已保存账号的 RT 导出为 JSON 备份文件">导出备份</button>
+            </div>
+          </div>
+          <div class="acc-list" id="acc-list"></div>
+        </div>
+
+        <!-- Tab 2: Refresh Token (RT) Login -->
+        <div class="acc-tab-pane" id="acc-pane-rt" style="display:none">
+          <div class="acc-rt-card">
+            <div class="form-group">
+              <div class="popover-label-row">
+                <label for="acc-rt-input">Refresh Token (RT)</label>
+                <button type="button" class="popover-link-btn" id="btn-acc-rt-toggle-mask">隐藏明文</button>
+              </div>
+              <textarea
+                id="acc-rt-input"
+                class="acc-rt-textarea"
+                rows="3"
+                spellcheck="false"
+                placeholder="粘贴 Google OAuth Refresh Token（通常以 1// 开头），也支持「邮箱----1//...」、「邮箱:1//...」或 Keyring JSON"
+              ></textarea>
+              <div class="form-hint">切换前会自动保留原已登录账号到列表；凭证将写入系统凭证管理器 (gemini:antigravity)，并由 agy 自动刷新 Access Token。</div>
+            </div>
+
+            <div class="form-grid acc-rt-meta-grid">
+              <div class="form-group">
+                <label for="acc-rt-label">备注名称（可选）</label>
+                <input type="text" id="acc-rt-label" maxlength="60" placeholder="例如：主号 Ultra / 备用号 2" />
+              </div>
+              <div class="form-group">
+                <label for="acc-rt-email">邮箱（可选，留空自动识别）</label>
+                <input type="text" id="acc-rt-email" placeholder="name@gmail.com" />
+              </div>
+            </div>
+
+            <div class="form-grid acc-rt-meta-grid">
+              <div class="form-group">
+                <label for="acc-rt-auth-method">账号类型</label>
+                <select id="acc-rt-auth-method">
+                  <option value="consumer">个人账号 (consumer · 默认)</option>
+                  <option value="enterprise">企业账号 (enterprise)</option>
+                </select>
+              </div>
+              <div class="form-group acc-rt-verify-col">
+                <label class="acc-check-row">
+                  <input type="checkbox" id="acc-rt-verify" checked />
+                  <span>写入后立即验证 RT 并获取邮箱与额度（失败自动回滚）</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="acc-feedback" id="acc-rt-feedback" style="display:none"></div>
+
+            <div class="acc-rt-actions">
+              <button type="button" class="btn-secondary" id="btn-acc-rt-save">仅保存到列表</button>
+              <button type="button" class="btn-primary" id="btn-acc-rt-login">RT 登录并立即切换</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Batch Import & Browser OAuth -->
+        <div class="acc-tab-pane" id="acc-pane-batch" style="display:none">
+          <div class="acc-batch-section">
+            <div class="popover-label-row">
+              <label for="acc-batch-input">批量导入 Refresh Token（每行一条或 JSON 数组）</label>
+              <button type="button" class="popover-link-btn" id="btn-acc-import-file">从文件导入 (.json / .txt)</button>
+            </div>
+            <textarea
+              id="acc-batch-input"
+              class="acc-rt-textarea"
+              rows="5"
+              spellcheck="false"
+              placeholder="支持每行一种格式：&#10;1//04xxxxxxxxxxxxxxxx...&#10;user1@gmail.com----1//04xxxxxxxxxxxxxxxx...&#10;备用号|user2@gmail.com|1//04xxxxxxxxxxxxxxxx...&#10;或直接粘贴导出的 JSON 备份内容"
+            ></textarea>
+            <div class="acc-feedback" id="acc-batch-feedback" style="display:none"></div>
+            <div class="acc-rt-actions">
+              <button type="button" class="btn-primary compact-btn" id="btn-acc-batch-import">一键批量导入到账号库</button>
+            </div>
+          </div>
+
+          <div class="acc-oauth-section">
+            <div class="acc-oauth-head">
+              <div class="switch-title">🌐 通过浏览器 Google OAuth 登录新账号</div>
+              <div class="switch-desc">若你还没有 RT，可先自动备份当前账号并启动官方 CLI 浏览器登录流程；登录完成后点右侧按钮即可抓取并保存 RT，之后随时一键切换。</div>
+            </div>
+            <div class="acc-oauth-actions">
+              <button type="button" class="btn-secondary compact-btn" id="btn-acc-launch-oauth">启动浏览器登录新账号</button>
+              <button type="button" class="btn-primary compact-btn" id="btn-acc-detect-oauth">登录完成后检测并导入</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span class="acc-modal-foot-hint" id="acc-modal-foot-hint">切换账号后将自动刷新模型与额度</span>
+        <button class="btn-primary" id="btn-done-accounts">完成</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast -->
   <div class="toast-container" id="toast-container"></div>
 
@@ -864,6 +1030,7 @@
   <script src="js/sidebar.js"></script>
   <script src="js/composer.js"></script>
   <script src="js/modals.js"></script>
+  <script src="js/accounts.js"></script>
   <script src="js/sidechat.js"></script>
   <script src="js/main.js"></script>
 </body>

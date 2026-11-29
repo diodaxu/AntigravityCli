@@ -564,6 +564,8 @@
       { id: 'act-orch', icon: '🧩', title: AG.state.orchestrationMode ? '退出编排模式' : '开启编排模式 (Swarm)', sub: '多智能体协作编排视图', badge: '/swarm', run: () => AG.els.btnOrchMode?.click() },
       { id: 'act-nh', icon: '⚡', title: '套用 Neon + Hydrogen 双模型编排', sub: 'Neon 主控编排 + Hydrogen 高速执行', badge: '编排', run: () => AG.applyNeonHydrogenPreset() },
       { id: 'act-mob', icon: '📱', title: '打开手机远程遥控与扫码配对', sub: '查看二维码、公网隧道与在线设备', badge: '远程', run: () => AG.openMobileModal() },
+      { id: 'act-acc', icon: '👤', title: '账号切换与 RT 登录', sub: '管理多账号、粘贴 Refresh Token 快速登录切换', badge: '账号', run: () => AG.openAccountsModal?.('list') },
+      { id: 'act-acc-rt', icon: '🔑', title: '使用 Refresh Token (RT) 登录', sub: '直接粘贴 Google Refresh Token 切换 Antigravity 账号', badge: 'RT', run: () => AG.openAccountsModal?.('rt') },
       { id: 'act-tpl', icon: '📋', title: '打开 Prompt 模板库', sub: '管理与调用常用提示词模板', badge: '模板', run: () => AG.openTemplatesModal() },
       { id: 'act-set', icon: '⚙️', title: '打开应用设置', sub: '工作区、模型、系统托盘与开机自启', badge: 'Ctrl+,', run: () => AG.openSettings() }
     ];
@@ -628,6 +630,27 @@
     if (convSection.length > 0) {
       items.push({ kind: 'group', label: q ? `跨会话全文命中 (${convSection.length})` : '最近对话' });
       for (const c of convSection.slice(0, 14)) items.push(c);
+    }
+
+    // Saved accounts quick switch in Command Palette
+    const savedAccounts = AG.state.accountsState?.accounts || [];
+    if (savedAccounts.length > 0 && (!ql || ql.includes('账号') || ql.includes('account') || ql.includes('rt') || savedAccounts.some((a) => `${a.label} ${a.email} ${a.name}`.toLowerCase().includes(ql)))) {
+      const matchedAccs = savedAccounts.filter(
+        (a) => !ql || ql.includes('账号') || ql.includes('account') || `${a.label} ${a.email} ${a.name}`.toLowerCase().includes(ql)
+      );
+      if (matchedAccs.length > 0) {
+        items.push({ kind: 'group', label: '快速切换账号' });
+        for (const a of matchedAccs.slice(0, 6)) {
+          items.push({
+            kind: 'item',
+            icon: a.isActive ? '✅' : '👤',
+            title: a.label || a.email || a.rtPreview || '未命名账号',
+            sub: a.label && a.email ? a.email : (a.isActive ? '当前正在使用' : '点击切换此账号'),
+            badge: a.isActive ? '当前' : '切换',
+            run: () => (a.isActive ? AG.openAccountsModal?.('list') : AG.switchToAccount?.(a.id))
+          });
+        }
+      }
     }
 
     // Recent workspaces

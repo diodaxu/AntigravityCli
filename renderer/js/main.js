@@ -2786,10 +2786,14 @@
           AG.closeShortcuts();
         } else if (AG.els.mobileModal.style.display === 'flex') {
           AG.closeMobileModal();
+        } else if (AG.els.accountsModal && AG.els.accountsModal.style.display === 'flex') {
+          AG.closeAccountsModal?.();
         } else if (AG.els.modelPickerPopover.style.display === 'flex') {
           AG.closeModelPicker();
         } else if (AG.els.contextPopover.style.display === 'block') {
           AG.closeContextPopover();
+        } else if (AG.els.accountPopover && AG.els.accountPopover.style.display === 'block') {
+          AG.closeAccountPopover?.();
         } else if (AG.els.quotaPopover.style.display === 'block') {
           AG.closeQuotaPopover();
         } else if (AG.els.workspacePopover.style.display === 'block') {
@@ -3041,6 +3045,7 @@
 
   async function init() {
     bindEvents();
+    AG.bindAccountEvents?.();
     AG.bindSideChatEvents?.();
     AG.initPanelResizers();
 
@@ -3073,7 +3078,8 @@
     }
     AG.renderConversationList();
 
-    // Fetch live quota non-blockingly on startup & refresh every 5 minutes
+    // Fetch live account state & quota non-blockingly on startup
+    AG.refreshAccountsState?.(false);
     AG.refreshQuota(true);
     setInterval(() => AG.refreshQuota(false), 5 * 60_000);
   }
