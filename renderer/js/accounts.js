@@ -53,26 +53,101 @@
     if (!quota || !quota.ok || !Array.isArray(quota.groups) || quota.groups.length === 0) return null;
     const gemGroup = quota.groups.find((g) => /gemini/i.test(g.name || '')) || quota.groups[0];
     const claudeGroup = quota.groups.find((g) => /claude|gpt/i.test(g.name || '')) || null;
-    const pctOf = (group, win) => {
+    const bucketOf = (group, win) => {
       const b = group?.buckets?.find((x) => x.window === win);
       if (!b || typeof b.remaining_fraction !== 'number') return null;
-      return Math.max(0, Math.min(100, Math.round(b.remaining_fraction * 100)));
+      return {
+        pct: Math.max(0, Math.min(100, Math.round(b.remaining_fraction * 100))),
+        resetTime: b.reset_time || ''
+      };
     };
+    const g5 = bucketOf(gemGroup, '5h');
+    const gW = bucketOf(gemGroup, 'weekly');
+    const c5 = claudeGroup ? bucketOf(claudeGroup, '5h') : null;
+    const cW = claudeGroup ? bucketOf(claudeGroup, 'weekly') : null;
     return {
-      gem5h: pctOf(gemGroup, '5h'),
-      gemWk: pctOf(gemGroup, 'weekly'),
-      claude5h: claudeGroup ? pctOf(claudeGroup, '5h') : null,
-      claudeWk: claudeGroup ? pctOf(claudeGroup, 'weekly') : null,
+      gem5h: g5 ? g5.pct : null,
+      gemWk: gW ? gW.pct : null,
+      gem5hReset: g5?.resetTime || '',
+      gemWkReset: gW?.resetTime || '',
+      claude5h: c5 ? c5.pct : null,
+      claudeWk: cW ? cW.pct : null,
+      claude5hReset: c5?.resetTime || '',
+      claudeWkReset: cW?.resetTime || '',
       credits: quota.credits ? Number(quota.credits.remaining || 0) : null,
       fetchedAt: quota.fetchedAt || 0
     };
   }
 
+  const GEMINI_SPARK_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M12 2C12 7.5 7.5 12 2 12H12V2Z" fill="#ea4335"/><path d="M12 2C12 7.5 16.5 12 22 12H12V2Z" fill="#fbbc05"/><path d="M12 22C12 16.5 16.5 12 22 12H12V22Z" fill="#34a853"/><path d="M12 22C12 16.5 7.5 12 2 12H12V22Z" fill="#4285f4"/></svg>';
+  const CLAUDE_SPARK_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg>';
+  const CLOCK_MINI_SVG = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>';
+
+  function formatResetShort(iso) {
+    if (!iso || String(iso).startsWith('1970-')) return '';
+    const diff = Date.parse(iso) - Date.now();
+    if (!diff || Number.isNaN(diff) || diff <= 0) return '';
+    const totalMin = Math.ceil(diff / 60_000);
+    if (totalMin >= 1440) {
+      const days = Math.floor(totalMin / 1440);
+      const hrs = Math.floor((totalMin % 1440) / 60);
+      return `${days}d ${hrs}h`;
+    }
+    if (totalMin >= 60) {
+      const hrs = Math.floor(totalMin / 60);
+      const mins = totalMin % 60;
+      return `${hrs}h ${mins}m`;
+    }
+    return `${totalMin}m`;
+  }
+
   function quotaLevelCls(pct) {
     if (pct === null || pct === undefined) return '';
-    if (pct <= 15) return 'q-low';
-    if (pct <= 40) return 'q-mid';
+    if (pct < 20) return 'q-low';
+    if (pct < 50) return 'q-mid';
     return 'q-ok';
+  }
+
+  function renderQuotaPillCard({ kind, label, pct, resetIso, windowType, compact = false }) {
+    if (pct === null || pct === undefined) return '';
+    const lvl = quotaLevelCls(pct);
+    const iconSvg = kind === 'claude' ? CLAUDE_SPARK_SVG : GEMINI_SPARK_SVG;
+    const resetTxt = formatResetShort(resetIso);
+    const resetHtml = resetTxt
+      ? `<span class="acc-q-card-reset ${windowType === 'weekly' ? 'is-weekly' : 'is-5h'}">${CLOCK_MINI_SVG}<span>${AG.escapeHtml(resetTxt)}</span></span>`
+      : '<span class="acc-q-card-reset is-na">N/A</span>';
+    return `<div class="acc-q-card ${compact ? 'compact' : ''}">
+      <span class="acc-q-card-icon">${iconSvg}</span>
+      <span class="acc-q-card-name" title="${AG.escapeHtml(label)}">${AG.escapeHtml(label)}</span>
+      ${resetHtml}
+      <span class="acc-q-card-pct ${lvl}">${pct}%</span>
+      <div class="acc-q-card-track"><div class="acc-q-card-fill ${lvl}" style="width:${pct}%"></div></div>
+    </div>`;
+  }
+
+  function renderAccountQuotaCards(qs, { compact = false, showFoot = false } = {}) {
+    if (!qs) return '';
+    const cards = [
+      renderQuotaPillCard({ kind: 'gemini', label: compact ? 'Gemini 5H' : 'Gemini 4 / 3.8 5H', pct: qs.gem5h, resetIso: qs.gem5hReset, windowType: '5h', compact }),
+      renderQuotaPillCard({ kind: 'claude', label: compact ? 'Claude 5H' : 'Claude 5.5 / GPT 5H', pct: qs.claude5h, resetIso: qs.claude5hReset, windowType: '5h', compact }),
+      renderQuotaPillCard({ kind: 'gemini', label: 'Gemini 周配额', pct: qs.gemWk, resetIso: qs.gemWkReset, windowType: 'weekly', compact }),
+      renderQuotaPillCard({ kind: 'claude', label: 'Claude 周配额', pct: qs.claudeWk, resetIso: qs.claudeWkReset, windowType: 'weekly', compact })
+    ].filter(Boolean);
+    if (cards.length === 0) return '';
+    let footHtml = '';
+    if (showFoot) {
+      const footPills = [];
+      if (qs.credits !== null && qs.credits > 0) {
+        footPills.push(`<span class="acc-q-pill accent">积分 ${AG.formatNumber(qs.credits)}</span>`);
+      }
+      if (qs.fetchedAt) {
+        footPills.push(`<span class="acc-q-time">更新于 ${AG.escapeHtml(AG.formatTimeAgo(qs.fetchedAt))}</span>`);
+      }
+      if (footPills.length > 0) {
+        footHtml = `<div class="acc-q-foot">${footPills.join('')}</div>`;
+      }
+    }
+    return `${cards.join('')}${footHtml}`;
   }
 
   function setFeedback(el, type, htmlText) {
@@ -175,6 +250,7 @@
     }
 
     let listHtml = '';
+    const prog = AG.state.accountsRefreshProgress;
     if (accounts.length === 0) {
       listHtml = `<div class="wp-empty-hint" style="padding:10px 4px">账号库为空，可点击下方「RT 登录」添加或先保存当前登录账号</div>`;
     } else {
@@ -183,27 +259,35 @@
           const title = getDisplayTitle(a);
           const sub = a.label && a.email ? a.email : (a.email ? formatAuthMethodBadge(a.authMethod) : a.rtPreview || 'RT 账号');
           const qs = extractQuotaSummary(a.quota);
-          const quotaChip = qs && qs.gem5h !== null
-            ? `<span class="acc-pop-quota ${quotaLevelCls(qs.gem5h)}" title="上次缓存 Gemini 额度：5h ${qs.gem5h}% / 周 ${qs.gemWk ?? '--'}%">${qs.gem5h}%</span>`
-            : '';
+          const popCards = renderAccountQuotaCards(qs, { compact: true, showFoot: false });
+          const quotaHtml = popCards
+            ? `<div class="acc-pop-quotas">${popCards}</div>`
+            : '<div class="acc-pop-quotas"><span class="acc-pop-quota-empty">暂无额度信息 · 点击上方刷新全部</span></div>';
           const seed = a.email || a.label || a.id;
           return `<button type="button" class="acc-pop-item ${a.isActive ? 'active' : ''}" data-acc-pop-switch="${AG.escapeHtml(a.id)}" ${busy ? 'disabled' : ''}>
             <span class="acc-pop-avatar" style="background:${getAvatarStyle(seed)}">${AG.escapeHtml(getAvatarInitial(a))}</span>
             <span class="acc-pop-info">
-              <span class="acc-pop-name">${AG.escapeHtml(title)}</span>
+              <span class="acc-pop-head-row">
+                <span class="acc-pop-name">${AG.escapeHtml(title)}</span>
+                ${a.isActive ? '<span class="acc-pop-cur">当前</span>' : ''}
+              </span>
               <span class="acc-pop-sub">${AG.escapeHtml(sub)}</span>
+              ${quotaHtml}
             </span>
-            ${quotaChip}
-            ${a.isActive ? '<span class="acc-pop-cur">当前</span>' : ''}
           </button>`;
         })
         .join('');
     }
 
+    const refreshLabel = prog ? `刷新中 ${prog.current}/${prog.total}` : '刷新全部额度';
     AG.els.accountPopover.innerHTML = `
       <div class="qp-head">
         <span>账号切换</span>
-        <button type="button" class="popover-link-btn" data-acc-pop-manage="list">管理全部</button>
+        <div style="display:flex;align-items:center;gap:8px">
+          ${accounts.length > 0 ? `<button type="button" class="popover-link-btn" data-acc-pop-refresh-all="1" ${busy ? 'disabled' : ''}>${AG.escapeHtml(refreshLabel)}</button>` : ''}
+          ${accounts.length > 0 || cur?.loggedIn ? `<button type="button" class="popover-link-btn" data-acc-pop-export="1" ${busy ? 'disabled' : ''}>导出(含RT)</button>` : ''}
+          <button type="button" class="popover-link-btn" data-acc-pop-manage="list">管理全部</button>
+        </div>
       </div>
       ${unsavedHtml}
       <div class="acc-pop-list">${listHtml}</div>
@@ -263,8 +347,15 @@
     if (AG.els.accTabCount) {
       AG.els.accTabCount.textContent = String(accounts.length);
     }
+    if (AG.els.btnAccRefreshAllQuota) {
+      const prog = AG.state.accountsRefreshProgress;
+      AG.els.btnAccRefreshAllQuota.disabled = accounts.length === 0 || busy;
+      AG.els.btnAccRefreshAllQuota.textContent = prog
+        ? `刷新中 (${prog.current}/${prog.total})…`
+        : '一键刷新全部额度';
+    }
     if (AG.els.btnAccExport) {
-      AG.els.btnAccExport.disabled = accounts.length === 0 || busy;
+      AG.els.btnAccExport.disabled = (accounts.length === 0 && !cur?.loggedIn) || busy;
     }
     if (AG.els.btnAccImportCurrent) {
       AG.els.btnAccImportCurrent.disabled = !cur?.loggedIn || busy;
@@ -363,23 +454,10 @@
         const isEditing = AG.state.editingAccountId === a.id;
         const qs = extractQuotaSummary(a.quota);
 
-        let quotaHtml = '';
-        if (qs) {
-          const pills = [];
-          if (qs.gem5h !== null) {
-            pills.push(`<span class="acc-q-pill ${quotaLevelCls(qs.gem5h)}">Gemini 5h ${qs.gem5h}% · 周 ${qs.gemWk ?? '--'}%</span>`);
-          }
-          if (qs.claude5h !== null) {
-            pills.push(`<span class="acc-q-pill ${quotaLevelCls(qs.claude5h)}">Claude 5h ${qs.claude5h}% · 周 ${qs.claudeWk ?? '--'}%</span>`);
-          }
-          if (qs.credits !== null && qs.credits > 0) {
-            pills.push(`<span class="acc-q-pill accent">积分 ${AG.formatNumber(qs.credits)}</span>`);
-          }
-          if (qs.fetchedAt) {
-            pills.push(`<span class="acc-q-time">${AG.escapeHtml(AG.formatTimeAgo(qs.fetchedAt))}</span>`);
-          }
-          quotaHtml = `<div class="acc-quota-row">${pills.join('')}</div>`;
-        }
+        const quotaCardsHtml = renderAccountQuotaCards(qs, { compact: false, showFoot: true });
+        const quotaHtml = quotaCardsHtml
+          ? `<div class="acc-quota-grid">${quotaCardsHtml}</div>`
+          : `<div class="acc-q-empty-hint">暂未获取额度信息 · 点击上方「一键刷新全部额度」查看</div>`;
 
         const statusBadge = a.isActive
           ? '<span class="acc-pill ok">当前使用</span>'
@@ -417,7 +495,6 @@
             <div class="acc-item-body">
               ${headerMainHtml}
               <div class="acc-item-meta">${AG.escapeHtml(subParts.join(' · ') || '已保存账号')}</div>
-              ${quotaHtml}
               ${a.lastError ? `<div class="acc-item-err">${AG.escapeHtml(a.lastError)}</div>` : ''}
             </div>
             <div class="acc-item-actions">
@@ -427,6 +504,7 @@
               <button type="button" class="insp-mini-btn del" data-acc-action="delete" data-id="${AG.escapeHtml(a.id)}" title="从账号库移除" ${busy ? 'disabled' : ''}>删除</button>
             </div>
           </div>
+          ${quotaHtml}
         </div>`;
       })
       .join('');
@@ -727,6 +805,79 @@
     }
   };
 
+  AG.refreshAllAccountsQuotas = async function refreshAllAccountsQuotas(force = false) {
+    if (AG.state.accountsBusy) return;
+    const total = Array.isArray(AG.state.accountsState?.accounts) ? AG.state.accountsState.accounts.length : 0;
+    if (total === 0) {
+      AG.showToast('账号库暂无可刷新的账号', 'error');
+      return;
+    }
+
+    AG.state.accountsBusy = true;
+    AG.state.accountsRefreshProgress = { current: 0, total };
+    AG.renderAccountCard();
+    if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
+
+    try {
+      const res = await AG.api.refreshAllAccountQuotas({ force });
+      if (res?.needConfirmRunning) {
+        AG.state.accountsBusy = false;
+        AG.state.accountsRefreshProgress = null;
+        AG.renderAccountCard();
+        if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
+        const ok = await AG.showConfirm({
+          title: '确认一键刷新全部账号额度',
+          message: res.error || '当前有正在运行的对话，批量刷新额度会短暂切换凭证，确定继续吗？',
+          okText: '继续刷新',
+          danger: true
+        });
+        if (ok) await AG.refreshAllAccountsQuotas(true);
+        return;
+      }
+
+      if (res?.state) AG.state.accountsState = res.state;
+      if (!res?.ok) {
+        AG.showToast(res?.error || '批量刷新额度失败', 'error');
+        return;
+      }
+      if (res.activeQuota && res.activeQuota.ok) {
+        AG.state.quota = res.activeQuota;
+        AG.state.lastQuotaFetchAt = Date.now();
+        AG.renderQuotaCard();
+      }
+      const summary =
+        res.failed > 0
+          ? `全部额度刷新完成：成功 ${res.succeeded} 个，失败 ${res.failed} 个`
+          : `已刷新全部 ${res.succeeded} 个账号的实时额度`;
+      AG.showToast(summary, res.failed > 0 && res.succeeded === 0 ? 'error' : 'info');
+    } catch (err) {
+      AG.showToast(`刷新全部额度失败：${err?.message || err}`, 'error');
+    } finally {
+      AG.state.accountsBusy = false;
+      AG.state.accountsRefreshProgress = null;
+      AG.renderAccountCard();
+      if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
+    }
+  };
+
+  AG.exportAccountsWithRt = async function exportAccountsWithRt() {
+    const ok = await AG.showConfirm({
+      title: '导出账号信息备份（含 RT）',
+      message: '导出的文件包含全部账号信息及明文 Refresh Token（支持保存为 JSON 完整备份或 TXT「邮箱----RT」文本，包含当前登录账号）。请务必妥善保管、切勿上传公开仓库或泄露给他人。是否继续导出？',
+      okText: '选择保存位置',
+      danger: false
+    });
+    if (!ok) return;
+    const res = await AG.api.exportAccountsBackup();
+    if (res?.canceled) return;
+    if (!res?.ok) {
+      AG.showToast(res?.error || '导出失败', 'error');
+      return;
+    }
+    const fmtLabel = res.format === 'txt' ? 'TXT 文本' : 'JSON 备份';
+    AG.showToast(`已导出 ${res.count} 个账号信息（含 RT · ${fmtLabel}）`);
+  };
+
   AG.bindAccountEvents = function bindAccountEvents() {
     // Titlebar account icon button
     AG.els.btnAccounts?.addEventListener('click', () => AG.openAccountsModal('list'));
@@ -757,6 +908,19 @@
       if (importBtn) {
         e.stopPropagation();
         await AG.importCurrentCliAccount();
+        return;
+      }
+      const refreshAllBtn = e.target.closest('[data-acc-pop-refresh-all]');
+      if (refreshAllBtn) {
+        e.stopPropagation();
+        await AG.refreshAllAccountsQuotas(false);
+        return;
+      }
+      const exportBtn = e.target.closest('[data-acc-pop-export]');
+      if (exportBtn) {
+        e.stopPropagation();
+        AG.closeAccountPopover();
+        await AG.exportAccountsWithRt();
         return;
       }
       const manageBtn = e.target.closest('[data-acc-pop-manage]');
@@ -824,23 +988,20 @@
     });
 
     // List toolbar actions
+    AG.els.btnAccRefreshAllQuota?.addEventListener('click', () => AG.refreshAllAccountsQuotas(false));
     AG.els.btnAccImportCurrent?.addEventListener('click', () => AG.importCurrentCliAccount());
-    AG.els.btnAccExport?.addEventListener('click', async () => {
-      const ok = await AG.showConfirm({
-        title: '导出账号 RT 备份',
-        message: '导出的 JSON 文件包含明文 Refresh Token，请务必妥善保管、切勿上传到公开仓库或分享给他人。是否继续导出？',
-        okText: '选择保存位置',
-        danger: false
+    AG.els.btnAccExport?.addEventListener('click', () => AG.exportAccountsWithRt());
+
+    if (typeof AG.api?.onAccountsRefreshProgress === 'function') {
+      AG.api.onAccountsRefreshProgress((prog) => {
+        AG.state.accountsRefreshProgress = prog && prog.total ? { current: prog.current, total: prog.total } : null;
+        if (Array.isArray(prog?.accounts) && AG.state.accountsState) {
+          AG.state.accountsState = { ...AG.state.accountsState, accounts: prog.accounts };
+        }
+        AG.renderAccountCard();
+        if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
       });
-      if (!ok) return;
-      const res = await AG.api.exportAccountsBackup();
-      if (res?.canceled) return;
-      if (!res?.ok) {
-        AG.showToast(res?.error || '导出失败', 'error');
-        return;
-      }
-      AG.showToast(`已导出 ${res.count} 个账号备份`);
-    });
+    }
 
     // List item delegated actions
     AG.els.accList?.addEventListener('click', async (e) => {

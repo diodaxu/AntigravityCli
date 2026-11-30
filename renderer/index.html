@@ -325,11 +325,14 @@
                     <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
                   </button>
                   <div class="model-picker-popover" id="model-picker-popover" style="display:none">
-                    <div class="mp-search-row">
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                      <input type="text" id="model-picker-search" placeholder="搜索模型名称或 ID..." />
+                    <div class="mp-main-panel">
+                      <div class="mp-search-row">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                        <input type="text" id="model-picker-search" placeholder="搜索主模型或思考强度..." />
+                      </div>
+                      <div class="mp-list" id="model-picker-list"></div>
                     </div>
-                    <div class="mp-list" id="model-picker-list"></div>
+                    <div class="mp-effort-popover" id="model-picker-effort-popover" style="display:none"></div>
                   </div>
                 </div>
 
@@ -578,6 +581,16 @@
             </div>
             <input type="checkbox" id="set-show-tools" />
           </label>
+        </div>
+
+        <div class="form-group">
+          <div class="popover-label-row">
+            <div>
+              <label>桌面快捷方式</label>
+              <div class="switch-desc" id="set-desktop-shortcut-desc">在桌面生成带图标的「Antigravity Desktop」快捷方式，双击无黑窗启动</div>
+            </div>
+            <button type="button" class="btn-secondary compact-btn" id="btn-create-desktop-shortcut">一键生成快捷方式</button>
+          </div>
         </div>
 
         <div class="form-group">
@@ -919,8 +932,9 @@
               <input type="text" id="acc-search-input" placeholder="筛选备注、邮箱或账号类型…" />
             </div>
             <div class="acc-toolbar-actions">
+              <button type="button" class="btn-primary compact-btn" id="btn-acc-refresh-all-quota" title="依次刷新账号库中所有账号的实时额度（刷新后自动恢复原账号）">一键刷新全部额度</button>
               <button type="button" class="btn-secondary compact-btn" id="btn-acc-import-current" title="将当前系统已登录的 CLI 账号保存到账号库">导入当前账号</button>
-              <button type="button" class="btn-secondary compact-btn" id="btn-acc-export" title="将已保存账号的 RT 导出为 JSON 备份文件">导出备份</button>
+              <button type="button" class="btn-secondary compact-btn" id="btn-acc-export" title="导出账号信息与明文 Refresh Token（支持 JSON 与 邮箱----RT 文本格式）">导出账号 (含 RT)</button>
             </div>
           </div>
           <div class="acc-list" id="acc-list"></div>

@@ -1471,6 +1471,7 @@
     });
     AG.els.modelPickerSearch.addEventListener('input', (e) => {
       AG.state.modelPickerIndex = 0;
+      AG.closeModelEffortPopover();
       AG.renderModelPickerList(e.target.value);
     });
     AG.els.modelPickerSearch.addEventListener('keydown', (e) => {
@@ -1480,24 +1481,55 @@
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         AG.moveModelPickerSelection(-1);
+      } else if (e.key === 'ArrowRight' && !AG.state.modelPickerExpandedBase) {
+        const activeEl = AG.els.modelPickerList.querySelector('.mp-item.kb-active');
+        if (activeEl?.dataset.expandBase) {
+          e.preventDefault();
+          AG.openModelEffortPopover(activeEl.dataset.expandBase, activeEl);
+        }
+      } else if (e.key === 'ArrowLeft' && AG.state.modelPickerExpandedBase) {
+        e.preventDefault();
+        AG.closeModelEffortPopover();
       } else if (e.key === 'Enter' && !e.isComposing) {
         e.preventDefault();
         AG.confirmModelPickerSelection();
       } else if (e.key === 'Escape') {
         e.preventDefault();
-        AG.closeModelPicker();
-        AG.els.promptInput.focus();
+        if (AG.state.modelPickerExpandedBase) {
+          AG.closeModelEffortPopover();
+        } else {
+          AG.closeModelPicker();
+          AG.els.promptInput.focus();
+        }
       }
     });
     AG.els.modelPickerList.addEventListener('click', async (e) => {
-      const favBtn = e.target.closest('[data-toggle-fav-model]');
-      if (favBtn) {
+      const favBaseBtn = e.target.closest('[data-toggle-fav-base]');
+      if (favBaseBtn) {
         e.stopPropagation();
-        await AG.toggleFavoriteModel(favBtn.dataset.toggleFavModel);
+        await AG.toggleFavoriteMainModel(favBaseBtn.dataset.toggleFavBase);
+        return;
+      }
+      const expandItem = e.target.closest('[data-expand-base]');
+      if (expandItem) {
+        e.stopPropagation();
+        const baseKey = expandItem.dataset.expandBase;
+        if (AG.state.modelPickerExpandedBase === baseKey) {
+          AG.closeModelEffortPopover();
+        } else {
+          AG.openModelEffortPopover(baseKey, expandItem);
+        }
         return;
       }
       const item = e.target.closest('[data-pick-model]');
       if (item) {
+        await AG.selectModel(item.dataset.pickModel);
+      }
+    });
+    AG.els.modelPickerEffortPopover.addEventListener('click', async (e) => {
+      const item = e.target.closest('[data-pick-model]');
+      if (item) {
+        e.stopPropagation();
         await AG.selectModel(item.dataset.pickModel);
       }
     });
@@ -2229,13 +2261,7 @@
       const link = e.target.closest('a.md-link');
       if (link) {
         e.preventDefault();
-        const href = link.getAttribute('href') || '';
-        const localFile = AG.parseLocalFileLink(href);
-        if (localFile) {
-          AG.openFilePreview(localFile.filePath, { startLine: localFile.startLine, endLine: localFile.endLine });
-        } else {
-          AG.api.openExternal(href);
-        }
+        AG.openMarkdownLink(link.getAttribute('href') || '');
       }
     });
 
@@ -2590,6 +2616,26 @@
     AG.els.btnCancelSettings.addEventListener('click', AG.closeSettings);
     AG.els.btnSaveSettings.addEventListener('click', AG.saveSettingsFromModal);
     AG.els.btnOpenTemplates.addEventListener('click', AG.openTemplatesModal);
+    AG.els.btnCreateDesktopShortcut?.addEventListener('click', async () => {
+      const btn = AG.els.btnCreateDesktopShortcut;
+      btn.disabled = true;
+      try {
+        const res = await AG.api.createDesktopShortcut();
+        if (!res?.ok) {
+          AG.showToast(res?.error || '生成桌面快捷方式失败', 'error');
+          return;
+        }
+        btn.textContent = '重新生成快捷方式';
+        if (AG.els.setDesktopShortcutDesc) {
+          AG.els.setDesktopShortcutDesc.textContent = `桌面已存在快捷方式（${res.shortcutPath}），点击可覆盖更新图标与路径`;
+        }
+        AG.showToast('已生成桌面快捷方式：Antigravity Desktop');
+      } catch (err) {
+        AG.showToast(`生成桌面快捷方式失败：${err?.message || err}`, 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
     AG.els.settingsModal.addEventListener('click', (e) => {
       if (e.target === AG.els.settingsModal) AG.closeSettings();
     });
@@ -2634,13 +2680,7 @@
       const link = e.target.closest('a.md-link');
       if (link) {
         e.preventDefault();
-        const href = link.getAttribute('href') || '';
-        const localFile = AG.parseLocalFileLink(href);
-        if (localFile) {
-          AG.openFilePreview(localFile.filePath, { startLine: localFile.startLine, endLine: localFile.endLine });
-        } else {
-          AG.api.openExternal(href);
-        }
+        AG.openMarkdownLink(link.getAttribute('href') || '');
       }
     });
 
@@ -3009,6 +3049,32 @@
           }
           if (AG.state.inspectorOpen && AG.state.inspectorTab === 'orchestration') {
             AG.refreshInspector(true);
+          }
+        } else if (evt.type === 'mobile:accounts-refresh-progress' && evt.progress) {
+          const prog = evt.progress;
+          AG.state.accountsRefreshProgress = prog.total ? { current: prog.current, total: prog.total } : null;
+          if (Array.isArray(prog.accounts) && AG.state.accountsState) {
+            AG.state.accountsState = { ...AG.state.accountsState, accounts: prog.accounts };
+          }
+          AG.renderAccountCard?.();
+          if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal?.();
+        } else if (evt.type === 'mobile:accounts-changed') {
+          AG.state.accountsRefreshProgress = null;
+          if (evt.state && evt.state.ok) {
+            AG.state.accountsState = evt.state;
+            AG.renderAccountCard?.();
+            if (AG.els.accountsModal?.style.display === 'flex') {
+              AG.renderAccountsModal?.();
+            }
+          } else {
+            AG.refreshAccountsState?.(true);
+          }
+          if (evt.quota && evt.quota.ok) {
+            AG.state.quota = evt.quota;
+            AG.state.lastQuotaFetchAt = Date.now();
+            AG.renderQuotaCard?.();
+          } else {
+            AG.refreshQuota?.(true);
           }
         } else if (evt.type === 'mobile:templates-changed' && Array.isArray(evt.templates)) {
           AG.state.promptTemplates = evt.templates;

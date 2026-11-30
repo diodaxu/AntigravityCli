@@ -288,6 +288,21 @@
 
     AG.els.settingsModal.style.display = 'flex';
     AG.onModalOpened(AG.els.settingsModal);
+
+    if (typeof AG.api?.getDesktopShortcutStatus === 'function' && AG.els.btnCreateDesktopShortcut) {
+      AG.api
+        .getDesktopShortcutStatus()
+        .then((res) => {
+          if (!res?.ok) return;
+          AG.els.btnCreateDesktopShortcut.textContent = res.exists ? '重新生成快捷方式' : '一键生成快捷方式';
+          if (AG.els.setDesktopShortcutDesc) {
+            AG.els.setDesktopShortcutDesc.textContent = res.exists
+              ? `桌面已存在快捷方式（${res.shortcutPath}），点击可覆盖更新图标与路径`
+              : '在桌面生成带图标的「Antigravity Desktop」快捷方式，双击无黑窗启动';
+          }
+        })
+        .catch(() => {});
+    }
   };
 
   AG.closeSettings = function closeSettings() {

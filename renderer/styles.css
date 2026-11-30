@@ -2473,6 +2473,14 @@ mark.find-highlight.active {
   position: absolute;
   bottom: calc(100% + 8px);
   left: 0;
+  display: flex;
+  align-items: flex-end;
+  z-index: 80;
+  overflow: visible;
+  animation: fadeIn 0.12s ease;
+}
+
+.mp-main-panel {
   width: 310px;
   max-height: 360px;
   display: flex;
@@ -2481,9 +2489,7 @@ mark.find-highlight.active {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-lg);
-  z-index: 80;
   overflow: hidden;
-  animation: fadeIn 0.12s ease;
 }
 
 .mp-search-row {
@@ -2532,7 +2538,7 @@ mark.find-highlight.active {
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
-.mp-item:hover, .mp-item.kb-active {
+.mp-item:hover, .mp-item.kb-active, .mp-item.expanded {
   background: var(--bg-surface-hover);
 }
 .mp-item.selected {
@@ -2540,6 +2546,9 @@ mark.find-highlight.active {
 }
 .mp-item.kb-active {
   outline: 1px solid rgba(99, 102, 241, 0.5);
+}
+.mp-item.expanded:not(.kb-active) {
+  outline: 1px solid var(--border-strong);
 }
 .mp-item-main {
   min-width: 0;
@@ -2571,6 +2580,19 @@ mark.find-highlight.active {
   color: var(--text-muted);
   flex-shrink: 0;
 }
+.mp-effort-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  flex-shrink: 0;
+}
 .mp-item-id {
   font-size: 10.5px;
   font-family: var(--font-mono);
@@ -2578,6 +2600,12 @@ mark.find-highlight.active {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.mp-item-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
 }
 .mp-fav-btn {
   border: none;
@@ -2590,6 +2618,106 @@ mark.find-highlight.active {
 }
 .mp-fav-btn:hover, .mp-fav-btn.fav {
   color: #f59e0b;
+}
+.mp-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  color: var(--text-muted);
+  transition: transform 0.12s ease, color 0.12s ease;
+}
+.mp-item:hover .mp-chevron,
+.mp-item.expanded .mp-chevron {
+  color: var(--text-primary);
+  transform: translateX(1px);
+}
+
+.mp-effort-popover {
+  position: absolute;
+  left: calc(100% + 8px);
+  top: 0;
+  width: 226px;
+  max-height: 300px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+  z-index: 81;
+  animation: fadeIn 0.1s ease;
+}
+.mp-effort-head {
+  padding: 8px 10px 7px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mp-effort-head-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mp-effort-head-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.mp-effort-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mp-effort-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.mp-effort-item:hover,
+.mp-effort-item.kb-active {
+  background: var(--bg-surface-hover);
+}
+.mp-effort-item.selected {
+  background: var(--accent-soft);
+}
+.mp-effort-item.kb-active {
+  outline: 1px solid rgba(99, 102, 241, 0.5);
+}
+.mp-effort-main {
+  min-width: 0;
+  flex: 1;
+}
+.mp-effort-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mp-effort-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.mp-effort-cn {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.mp-effort-check {
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 700;
+  flex-shrink: 0;
 }
 
 .compact-select {
@@ -6276,7 +6404,7 @@ button.orch-file-chip.clickable:hover {
   position: absolute;
   bottom: calc(100% + 6px);
   left: 10px;
-  width: 288px;
+  width: 396px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
@@ -6328,9 +6456,9 @@ button.orch-file-chip.clickable:hover {
 .acc-pop-item {
   width: 100%;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
-  padding: 6px 8px;
+  padding: 7px 8px;
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
   background: transparent;
@@ -6406,6 +6534,176 @@ button.orch-file-chip.clickable:hover {
 .acc-pop-quota.q-mid { color: var(--warning); background: var(--warning-soft); }
 .acc-pop-quota.q-low { color: var(--danger); background: var(--danger-soft); }
 
+.acc-pop-head-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.acc-pop-quotas {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+  margin-top: 6px;
+  width: 100%;
+}
+
+.acc-pop-quota-empty {
+  grid-column: 1 / -1;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+/* Bottom-Edge Progress Quota Pill Cards (2x2 Grid) */
+.acc-quota-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 8px;
+  margin-top: 6px;
+  width: 100%;
+}
+
+.acc-q-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 9px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.acc-q-card.compact {
+  padding: 4px 7px 6px;
+  gap: 4px;
+  border-radius: 6px;
+}
+
+.acc-q-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+}
+
+.acc-q-card.compact .acc-q-card-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.acc-q-card-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+
+.acc-q-card.compact .acc-q-card-name {
+  font-size: 10.5px;
+}
+
+.acc-q-card-reset {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.acc-q-card.compact .acc-q-card-reset {
+  font-size: 9.5px;
+  gap: 2px;
+}
+
+.acc-q-card-reset.is-5h {
+  color: #f59e0b;
+}
+
+.acc-q-card-reset.is-weekly {
+  color: #60a5fa;
+}
+
+[data-theme="light"] .acc-q-card-reset.is-5h {
+  color: #d97706;
+}
+
+[data-theme="light"] .acc-q-card-reset.is-weekly {
+  color: #4f46e5;
+}
+
+.acc-q-card-reset.is-na {
+  font-style: italic;
+  color: var(--text-muted);
+  opacity: 0.75;
+}
+
+.acc-q-card-pct {
+  font-size: 11.5px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  flex-shrink: 0;
+  min-width: 34px;
+  text-align: right;
+  color: #10b981;
+}
+
+.acc-q-card.compact .acc-q-card-pct {
+  font-size: 10.5px;
+  min-width: 28px;
+}
+
+.acc-q-card-pct.q-ok { color: #10b981; }
+.acc-q-card-pct.q-mid { color: #f59e0b; }
+.acc-q-card-pct.q-low { color: #f43f5e; }
+
+.acc-q-card-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2.5px;
+  background: rgba(148, 163, 184, 0.16);
+}
+
+.acc-q-card-fill {
+  height: 100%;
+  border-radius: 0 2px 2px 0;
+  background: #10b981;
+  transition: width 0.25s ease;
+}
+
+.acc-q-card-fill.q-ok { background: #10b981; }
+.acc-q-card-fill.q-mid { background: #f59e0b; }
+.acc-q-card-fill.q-low { background: #f43f5e; }
+
+.acc-q-foot {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.acc-q-empty-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 6px;
+}
+
 .acc-pop-cur {
   font-size: 10px;
   font-weight: 600;
@@ -6427,7 +6725,7 @@ button.orch-file-chip.clickable:hover {
 
 /* Accounts Modal */
 .modal-card-accounts {
-  width: min(720px, calc(100vw - 40px));
+  width: min(820px, calc(100vw - 40px));
   max-height: calc(100vh - 56px);
 }
 

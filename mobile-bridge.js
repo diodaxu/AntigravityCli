@@ -37,6 +37,7 @@ const {
 } = require('./agy-bridge');
 const { StorageManager } = require('./storage');
 const { SideChatManager } = require('./side-chat');
+const { AccountManager } = require('./account-manager');
 const { generateQrSvg } = require('./qrcode-svg');
 
 const gzipAsync = util.promisify(zlib.gzip);
@@ -244,6 +245,8 @@ class MobileBridgeServer {
     this.highlightCodeLines = deps.highlightCodeLines || null;
     this.onDesktopSync = deps.onDesktopSync || (() => {});
     this.getExtraPreviewRoots = deps.getExtraPreviewRoots || null;
+    this._getAccountManager = typeof deps.getAccountManager === 'function' ? deps.getAccountManager : null;
+    this._fallbackAccountManager = null;
     this.sideChatManager =
       deps.sideChatManager ||
       new SideChatManager({
@@ -2719,7 +2722,127 @@ class MobileBridgeServer {
     // GET /api/quota
     if (req.method === 'GET' && pathname === '/api/quota') {
       const quota = await fetchQuotaStatus(settings.customAgyPath);
+      if (quota && quota.ok) {
+        this._cachedQuota = quota;
+        this._getAccounts()
+          .recordActiveQuota(quota)
+          .catch(() => {});
+      }
       return this._sendJson(res, 200, { ok: true, quota });
+    }
+
+    // GET /api/accounts (safe account list + active keyring status, never returns raw RT)
+    if (req.method === 'GET' && pathname === '/api/accounts') {
+      const am = this._getAccounts();
+      const state = await am.getState({ syncActive: true });
+      return this._sendJson(res, 200, state);
+    }
+
+    // POST /api/accounts/switch
+    if (req.method === 'POST' && pathname === '/api/accounts/switch') {
+      const body = await this._readJsonBody(req);
+      const accountId = String(body.accountId || '').trim();
+      if (!accountId) {
+        return this._sendJson(res, 400, { ok: false, error: '缺少 accountId' });
+      }
+      const am = this._getAccounts();
+      const swRes = await am.switchAccount(accountId, {
+        verify: body.verify !== false,
+        rollbackOnFail: body.rollbackOnFail !== false,
+        force: Boolean(body.force)
+      });
+      if (swRes && swRes.ok) {
+        if (swRes.quota && swRes.quota.ok) {
+          this._cachedQuota = swRes.quota;
+          this.broadcastWs({ event: 'quota:updated', quota: swRes.quota });
+        }
+        this._warmMetadataCache(true).catch(() => {});
+      }
+      if (swRes?.state) {
+        this.broadcastWs({ event: 'accounts:updated', state: swRes.state });
+      }
+      if (swRes && (swRes.ok || swRes.state)) {
+        this.onDesktopSync({
+          type: 'mobile:accounts-changed',
+          state: swRes.state || null,
+          quota: swRes.quota || null
+        });
+      }
+      return this._sendJson(res, 200, swRes);
+    }
+
+    // POST /api/accounts/refresh-all-quotas
+    if (req.method === 'POST' && pathname === '/api/accounts/refresh-all-quotas') {
+      const body = await this._readJsonBody(req);
+      const am = this._getAccounts();
+      const refRes = await am.refreshAllQuotas({
+        force: Boolean(body.force),
+        onProgress: (prog) => {
+          this.broadcastWs({ event: 'accounts:refresh-progress', ...prog });
+          this.onDesktopSync({ type: 'mobile:accounts-refresh-progress', progress: prog });
+        }
+      });
+      if (refRes?.activeQuota && refRes.activeQuota.ok) {
+        this._cachedQuota = refRes.activeQuota;
+        this.broadcastWs({ event: 'quota:updated', quota: refRes.activeQuota });
+      }
+      if (refRes?.state) {
+        this.broadcastWs({ event: 'accounts:updated', state: refRes.state });
+        this.onDesktopSync({
+          type: 'mobile:accounts-changed',
+          state: refRes.state,
+          quota: refRes.activeQuota || null
+        });
+      }
+      return this._sendJson(res, 200, refRes);
+    }
+
+    // POST /api/accounts/import-current
+    if (req.method === 'POST' && pathname === '/api/accounts/import-current') {
+      const am = this._getAccounts();
+      const impRes = await am.importCurrentAccount({
+        quota: this._cachedQuota?.ok ? this._cachedQuota : null
+      });
+      if (impRes?.state) {
+        this.broadcastWs({ event: 'accounts:updated', state: impRes.state });
+        this.onDesktopSync({ type: 'mobile:accounts-changed', state: impRes.state, quota: null });
+      }
+      return this._sendJson(res, 200, impRes);
+    }
+
+    // POST /api/accounts/login-rt
+    if (req.method === 'POST' && pathname === '/api/accounts/login-rt') {
+      const body = await this._readJsonBody(req);
+      const input = String(body.input || '').trim();
+      if (!input) {
+        return this._sendJson(res, 400, { ok: false, error: '请输入 Refresh Token (RT)' });
+      }
+      const am = this._getAccounts();
+      const loginRes = await am.loginWithRefreshToken({
+        input,
+        label: String(body.label || '').trim(),
+        email: String(body.email || '').trim(),
+        authMethod: String(body.authMethod || 'consumer').trim() || 'consumer',
+        verify: body.verify !== false,
+        rollbackOnFail: body.rollbackOnFail !== false,
+        force: Boolean(body.force)
+      });
+      if (loginRes && loginRes.ok) {
+        if (loginRes.quota && loginRes.quota.ok) {
+          this._cachedQuota = loginRes.quota;
+          this.broadcastWs({ event: 'quota:updated', quota: loginRes.quota });
+        }
+        this._warmMetadataCache(true).catch(() => {});
+      }
+      if (loginRes?.state) {
+        this.broadcastWs({ event: 'accounts:updated', state: loginRes.state });
+        this.onDesktopSync({
+          type: 'mobile:accounts-changed',
+          state: loginRes.state,
+          quota: loginRes.quota || null
+        });
+      }
+      return this._sendJson(res, 200, loginRes);
     }
 
     // GET /api/git/status
@@ -3069,6 +3192,21 @@ class MobileBridgeServer {
     }
 
     return this._sendJson(res, 404, { ok: false, error: '未知 API 路径' });
+  }
+
+  _getAccounts() {
+    if (this._getAccountManager) {
+      return this._getAccountManager();
+    }
+    if (!this._fallbackAccountManager) {
+      this._fallbackAccountManager = new AccountManager({
+        dataDir: this.storage.dataDir,
+        fetchQuota: (customPath) => fetchQuotaStatus(customPath),
+        getCustomAgyPath: () => this.storage.getSettings().customAgyPath,
+        getRunningCount: () => this.runner?.activeProcesses?.size || 0
+      });
+    }
+    return this._fallbackAccountManager;
   }
 }
 

@@ -113,6 +113,8 @@
     previewCopyText: '',
     lightboxFilePath: '',
     modelPickerIndex: 0,
+    modelPickerExpandedBase: '',
+    modelPickerEffortIndex: 0,
     lastEscStopAt: 0,
     // Quota state
     quota: null,
@@ -122,6 +124,7 @@
     accountsState: null,
     accountsLoading: false,
     accountsBusy: false,
+    accountsRefreshProgress: null,
     accountsModalTab: 'list', // 'list' | 'rt' | 'batch'
     accountsSearch: '',
     editingAccountId: '',
@@ -234,6 +237,7 @@
     modelPickerPopover: $('model-picker-popover'),
     modelPickerSearch: $('model-picker-search'),
     modelPickerList: $('model-picker-list'),
+    modelPickerEffortPopover: $('model-picker-effort-popover'),
     modeSelect: $('mode-select'),
     effortSelect: $('effort-select'),
     btnSkipPerm: $('btn-skip-perm'),
@@ -296,6 +300,8 @@
     setLaunchLogin: $('set-launch-login'),
     setShowTools: $('set-show-tools'),
     btnOpenAccountsFromSettings: $('btn-open-accounts-from-settings'),
+    btnCreateDesktopShortcut: $('btn-create-desktop-shortcut'),
+    setDesktopShortcutDesc: $('set-desktop-shortcut-desc'),
     btnOpenTemplates: $('btn-open-templates'),
     setAgyPath: $('set-agy-path'),
     setCliDiag: $('set-cli-diag'),
@@ -378,6 +384,7 @@
     accPaneBatch: $('acc-pane-batch'),
     accSearchWrap: $('acc-search-wrap'),
     accSearchInput: $('acc-search-input'),
+    btnAccRefreshAllQuota: $('btn-acc-refresh-all-quota'),
     btnAccImportCurrent: $('btn-acc-import-current'),
     btnAccExport: $('btn-acc-export'),
     accList: $('acc-list'),
@@ -476,6 +483,16 @@
       endLine = lineMatch[2] ? Number(lineMatch[2]) : startLine;
     }
     return { filePath, startLine, endLine };
+  };
+
+  AG.openMarkdownLink = async function openMarkdownLink(href) {
+    const localFile = AG.parseLocalFileLink(href);
+    if (localFile) {
+      const ok = await AG.api.showInFolder(localFile.filePath);
+      if (!ok) AG.showToast('文件不存在或已被移动', 'error');
+      return;
+    }
+    AG.api.openExternal(href);
   };
 
   AG.shortenPath = function shortenPath(p) {

@@ -568,13 +568,7 @@
       const link = e.target.closest('a.md-link');
       if (link) {
         e.preventDefault();
-        const href = link.getAttribute('href') || '';
-        const localFile = AG.parseLocalFileLink(href);
-        if (localFile) {
-          AG.openFilePreview(localFile.filePath, { startLine: localFile.startLine, endLine: localFile.endLine });
-        } else {
-          AG.api.openExternal(href);
-        }
+        AG.openMarkdownLink(link.getAttribute('href') || '');
       }
     });
 

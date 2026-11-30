@@ -1478,23 +1478,301 @@ class AccountManager {
     }
   }
 
+  async refreshAllQuotas({ force = false, onProgress = null } = {}) {
+    return this._withLock(async () => {
+      if (typeof this.fetchQuota !== 'function') {
+        return { ok: false, error: '当前环境未配置额度查询接口' };
+      }
+
+      const runningCount = Number(this.getRunningCount() || 0);
+      if (runningCount > 0 && !force) {
+        return {
+          ok: false,
+          needConfirmRunning: true,
+          runningCount,
+          error: `当前有 ${runningCount} 个对话正在运行，一键刷新所有账号额度会短暂切换凭证，可能影响进行中的请求，是否继续？`
+        };
+      }
+
+      let origRaw = null;
+      try {
+        origRaw = await this.keyring.readRaw();
+      } catch {}
+      const origCred = origRaw ? parseKeyringBlob(origRaw) : null;
+      const origCache = this._readCliCacheFiles();
+      const origMatched = this._findAccountByCred(origCred);
+
+      const eligible = this._accounts.filter((a) => Boolean(a.refreshToken));
+      if (eligible.length === 0) {
+        return { ok: false, error: '账号库暂无可刷新的已保存账号（请先导入或添加账号）' };
+      }
+
+      // Refresh the currently active account first (avoids an unnecessary keyring swap before reading it)
+      const ordered = eligible.slice().sort((a, b) => {
+        const aAct = origMatched && a.id === origMatched.id ? 1 : 0;
+        const bAct = origMatched && b.id === origMatched.id ? 1 : 0;
+        return bAct - aAct;
+      });
+
+      const results = [];
+      let succeeded = 0;
+      let failed = 0;
+      let activeQuota = null;
+      let latestOrigRaw = origRaw;
+      let latestOrigCache = { ...origCache };
+      let keyringSwapped = false;
+
+      const emitProgress = async (current, acc, ok, errMsg = '') => {
+        if (typeof onProgress !== 'function') return;
+        try {
+          const pubAccounts = this._accounts.map((x) => this._toPublicAccount(x, origCred));
+          onProgress({
+            current,
+            total: ordered.length,
+            accountId: acc.id,
+            label: acc.label || acc.email || acc.rtPreview || acc.id,
+            ok,
+            error: errMsg,
+            accounts: pubAccounts
+          });
+        } catch {}
+      };
+
+      try {
+        for (let i = 0; i < ordered.length; i++) {
+          const acc = ordered[i];
+          const isOrigActive = Boolean(origMatched && acc.id === origMatched.id);
+
+          try {
+            if (!isOrigActive) {
+              const payloadStr = buildKeyringPayload({
+                accessToken: acc.accessToken,
+                refreshToken: acc.refreshToken,
+                expiry: acc.tokenExpiry,
+                expiresIn: acc.expiresIn,
+                authMethod: acc.authMethod,
+                email: acc.email,
+                forceRefresh: !isAccessTokenFresh(acc.accessToken, acc.tokenExpiry)
+              });
+              await this.keyring.writeRaw(payloadStr);
+              keyringSwapped = true;
+              this._writeCliCacheFiles({
+                defaultProjectId: acc.defaultProjectId || null,
+                onboardingJson: acc.onboardingJson || null
+              });
+            }
+
+            const qRes = await this.fetchQuota(this.getCustomAgyPath());
+            let afterRaw = null;
+            try {
+              afterRaw = await this.keyring.readRaw();
+            } catch {}
+            const afterCred = afterRaw ? parseKeyringBlob(afterRaw) : null;
+            const afterCache = this._readCliCacheFiles();
+
+            if (isOrigActive) {
+              if (afterRaw) latestOrigRaw = afterRaw;
+              if (afterCache.defaultProjectId || afterCache.onboardingJson) {
+                latestOrigCache = afterCache;
+              }
+            }
+
+            if (afterCred) {
+              if (afterCred.accessToken && afterCred.accessToken !== EXPIRED_SENTINEL_ACCESS) {
+                acc.accessToken = afterCred.accessToken;
+                acc.tokenExpiry = afterCred.expiry || acc.tokenExpiry;
+                acc.expiresIn = afterCred.expiresIn || acc.expiresIn;
+              }
+              if (afterCred.refreshToken && afterCred.refreshToken !== acc.refreshToken) {
+                acc.refreshToken = afterCred.refreshToken;
+                acc.rtHash = sha256Hex(afterCred.refreshToken);
+                acc.rtPreview = maskRefreshToken(afterCred.refreshToken);
+              }
+              if (afterCred.email && !acc.email) {
+                acc.email = normalizeEmail(afterCred.email) || afterCred.email;
+              }
+              if (afterCred.authMethod) {
+                acc.authMethod = afterCred.authMethod;
+              }
+            }
+            if (afterCache.defaultProjectId) acc.defaultProjectId = afterCache.defaultProjectId.trim();
+            if (afterCache.onboardingJson) acc.onboardingJson = afterCache.onboardingJson.trim();
+
+            if (qRes && qRes.ok) {
+              acc.quota = qRes;
+              acc.status = 'ok';
+              acc.lastError = '';
+              acc.updatedAt = Date.now();
+              if (isOrigActive) activeQuota = qRes;
+
+              if (
+                afterCred &&
+                isAccessTokenFresh(afterCred.accessToken, afterCred.expiry, 15_000) &&
+                (!acc.email || !acc.name || !acc.picture)
+              ) {
+                const info = await this.fetchGoogleUserInfo(afterCred.accessToken);
+                if (info) {
+                  if (info.email && !acc.email) acc.email = info.email;
+                  if (info.name && !acc.name) acc.name = info.name;
+                  if (info.picture && !acc.picture) acc.picture = info.picture;
+                }
+              }
+
+              this._saveVault();
+              succeeded++;
+              results.push({ id: acc.id, ok: true, error: '' });
+              await emitProgress(i + 1, acc, true, '');
+            } else {
+              const errMsg = formatAuthError(qRes?.error || '获取额度失败');
+              acc.status = 'error';
+              acc.lastError = errMsg;
+              acc.updatedAt = Date.now();
+              this._saveVault();
+              failed++;
+              results.push({ id: acc.id, ok: false, error: errMsg });
+              await emitProgress(i + 1, acc, false, errMsg);
+            }
+          } catch (err) {
+            const errMsg = formatAuthError(err?.message || String(err));
+            acc.status = 'error';
+            acc.lastError = errMsg;
+            acc.updatedAt = Date.now();
+            this._saveVault();
+            failed++;
+            results.push({ id: acc.id, ok: false, error: errMsg });
+            await emitProgress(i + 1, acc, false, errMsg);
+          }
+        }
+      } finally {
+        if (keyringSwapped) {
+          try {
+            if (latestOrigRaw) {
+              await this.keyring.writeRaw(latestOrigRaw);
+            } else {
+              await this.keyring.deleteRaw();
+            }
+          } catch {}
+          this._writeCliCacheFiles(latestOrigCache);
+        }
+      }
+
+      const state = await this.getState({ syncActive: false });
+      return {
+        ok: true,
+        total: ordered.length,
+        succeeded,
+        failed,
+        results,
+        activeQuota,
+        state
+      };
+    });
+  }
+
   getRawRefreshToken(accountId) {
     const acc = this._accounts.find((a) => a.id === accountId);
     return acc?.refreshToken || '';
   }
 
   exportBackupPayload() {
+    return this._formatExportPayload(this._accounts, null);
+  }
+
+  _extractExportQuotaSummary(quota) {
+    if (!quota || !quota.ok || !Array.isArray(quota.groups) || quota.groups.length === 0) return null;
+    const gem = quota.groups.find((g) => /gemini/i.test(g.name || '')) || quota.groups[0];
+    const claude = quota.groups.find((g) => /claude|gpt/i.test(g.name || '')) || null;
+    const pct = (group, win) => {
+      const b = group?.buckets?.find((x) => x.window === win);
+      return b && typeof b.remaining_fraction === 'number'
+        ? Math.max(0, Math.min(100, Math.round(b.remaining_fraction * 100)))
+        : null;
+    };
     return {
-      format: 'antigravity-desktop-accounts-v1',
+      gemini_5h_pct: pct(gem, '5h'),
+      gemini_weekly_pct: pct(gem, 'weekly'),
+      claude_5h_pct: claude ? pct(claude, '5h') : null,
+      claude_weekly_pct: claude ? pct(claude, 'weekly') : null,
+      credits: quota.credits ? Number(quota.credits.remaining || 0) : null,
+      fetched_at: quota.fetchedAt ? new Date(quota.fetchedAt).toISOString() : ''
+    };
+  }
+
+  _formatExportPayload(accountsList, activeId = null) {
+    return {
+      format: 'antigravity-desktop-accounts-v2',
       exportedAt: new Date().toISOString(),
-      accounts: this._accounts.map((a) => ({
+      accounts: accountsList.map((a) => ({
+        id: a.id || '',
         label: a.label || '',
         email: a.email || '',
         name: a.name || '',
         auth_method: a.authMethod || 'consumer',
-        refresh_token: a.refreshToken || ''
+        refresh_token: a.refreshToken || '',
+        status: a.status || 'unverified',
+        is_active: Boolean(activeId && a.id === activeId),
+        created_at: a.createdAt ? new Date(a.createdAt).toISOString() : '',
+        last_used_at: a.lastUsedAt ? new Date(a.lastUsedAt).toISOString() : '',
+        quota: this._extractExportQuotaSummary(a.quota)
       }))
     };
+  }
+
+  async buildExportData() {
+    let activeId = null;
+    const list = this._accounts.map((a) => ({ ...a }));
+    try {
+      const raw = await this.keyring.readRaw();
+      const cred = raw ? parseKeyringBlob(raw) : null;
+      if (cred && cred.refreshToken) {
+        const matched = this._findAccountByCred(cred);
+        if (matched) {
+          activeId = matched.id;
+          const copy = list.find((x) => x.id === matched.id);
+          if (copy) {
+            if (!copy.refreshToken) copy.refreshToken = cred.refreshToken;
+            if (!copy.email && cred.email) copy.email = normalizeEmail(cred.email) || cred.email;
+          }
+        } else {
+          const liveId = 'active-live-account';
+          activeId = liveId;
+          list.unshift({
+            id: liveId,
+            label: '当前登录账号',
+            email: normalizeEmail(cred.email) || cred.email || '',
+            name: '',
+            authMethod: cred.authMethod || 'consumer',
+            refreshToken: cred.refreshToken,
+            status: 'ok',
+            createdAt: Date.now(),
+            lastUsedAt: Date.now(),
+            quota: null
+          });
+        }
+      }
+    } catch {}
+    return this._formatExportPayload(list, activeId);
+  }
+
+  formatExportAsText(payload) {
+    const data = payload || this.exportBackupPayload();
+    const lines = [
+      '# Antigravity 账号信息导出备份（含明文 Refresh Token，请妥善保管）',
+      `# 导出时间: ${data.exportedAt || new Date().toISOString()}`,
+      `# 账号数量: ${(data.accounts || []).length}`,
+      '# 每行格式: [备注|]邮箱----RefreshToken（可直接粘贴到「批量导入」或「从文件导入」）',
+      ''
+    ];
+    for (const a of data.accounts || []) {
+      const rt = String(a.refresh_token || '').trim();
+      if (!rt) continue;
+      const prefixParts = [];
+      if (a.label) prefixParts.push(String(a.label).replace(/[|\r\n]/g, ' ').trim());
+      if (a.email) prefixParts.push(String(a.email).trim());
+      const line = prefixParts.length > 0 ? `${prefixParts.join('|')}----${rt}` : rt;
+      lines.push(line);
+    }
+    return `${lines.join('\r\n')}\r\n`;
   }
 }
 

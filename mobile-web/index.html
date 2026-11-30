@@ -328,6 +328,17 @@
       <button class="d-link-btn" id="btn-d-batch-cancel" type="button">取消</button>
     </div>
 
+    <!-- Bottom Account Switcher Card inside Drawer -->
+    <div class="d-account-box" id="d-account-box" role="button" tabindex="0" aria-label="切换账号">
+      <div class="d-acc-avatar" id="d-acc-avatar">?</div>
+      <div class="d-acc-info">
+        <div class="d-acc-name" id="d-acc-name">账号读取中…</div>
+        <div class="d-acc-sub" id="d-acc-sub">点击切换账号</div>
+      </div>
+      <span class="d-acc-badge" id="d-acc-count" style="display:none">0</span>
+      <button class="d-link-btn" id="btn-d-switch-account" type="button">切换</button>
+    </div>
+
     <!-- Bottom Quota Card inside Drawer -->
     <div class="d-quota-box" id="d-quota-box">
       <div class="d-quota-head">
@@ -430,6 +441,19 @@
       <input type="search" class="d-search" id="m-model-search" placeholder="搜索模型名称（如 claude / flash / neon / xhigh）…" aria-label="搜索模型" autocomplete="off" />
     </div>
     <div class="m-modal-body" id="m-model-list"></div>
+  </div>
+
+  <!-- Mobile Account Switcher Modal -->
+  <div class="m-modal" id="m-accounts-modal" role="dialog" aria-modal="true" aria-label="切换账号" style="display:none">
+    <div class="m-modal-head">
+      <div class="m-modal-title-wrap">
+        <div class="m-modal-title">切换账号</div>
+        <div class="m-modal-sub" id="m-acc-sub">与电脑端账号库实时同步</div>
+      </div>
+      <button class="c-btn-sec" id="btn-m-acc-refresh" type="button" style="height:36px;padding:0 12px;font-size:12px">刷新</button>
+      <button class="m-icon-btn" id="btn-m-close-acc" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="m-modal-body" id="m-acc-body"></div>
   </div>
 
   <!-- Fullscreen File / Diff Preview Modal -->

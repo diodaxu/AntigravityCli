@@ -33,73 +33,267 @@
     AG.hideMentionMenu();
   };
 
-  // Grouped Searchable Model Picker Popover
-  function classifyModelFamily(m) {
-    const id = (m.id || '').toLowerCase();
-    if (id.includes('neon') && !id.includes('orchestrator')) return 'Gemini 4 Neon';
-    if (id.includes('hydrogen')) return 'Gemini 4 Hydrogen';
-    if (id.includes('carbon') || id.includes('argon')) return 'Gemini 4 Carbon / Argon';
-    if (id.includes('orchestrator')) return 'Orchestrator 编排';
-    if (id.startsWith('gemini-4')) return 'Gemini 4 系列';
-    if (id.includes('flash')) return 'Gemini 3.8 Flash';
-    if (id.includes('claude')) return 'Claude 5.5';
-    if (id.includes('gpt')) return 'GPT-OSS';
+  // Two-Level Main Model + Thinking Effort Picker Popover
+  const EFFORT_META = {
+    max: { order: 0, label: 'Max', cn: '最高' },
+    xhigh: { order: 1, label: 'XHigh', cn: '极高' },
+    high: { order: 2, label: 'High', cn: '高' },
+    medium: { order: 3, label: 'Medium', cn: '中' },
+    low: { order: 4, label: 'Low', cn: '低' },
+    minimal: { order: 5, label: 'Minimal', cn: '极简' },
+    none: { order: 6, label: 'None', cn: '关闭' }
+  };
+
+  let lastMainModelMap = new Map();
+
+  function parseModelBaseAndEffort(m) {
+    const id = String(m?.id || '').trim();
+    const label = String(m?.label || id).trim();
+    const labelMatch = label.match(/^(.+?)\s*\((max|xhigh|high|medium|low|minimal|none)\)\s*$/i);
+    const idMatch = id.match(/^(.+?)-(max|xhigh|high|medium|low|minimal|none)$/i);
+    if (labelMatch) {
+      const effortKey = labelMatch[2].toLowerCase();
+      const meta = EFFORT_META[effortKey];
+      const baseName = labelMatch[1].trim();
+      const baseKey = idMatch ? idMatch[1].toLowerCase() : baseName.toLowerCase();
+      return { baseKey, baseName, effortKey, effortLabel: meta.label, effortCn: meta.cn, effortOrder: meta.order, model: m };
+    }
+    if (idMatch) {
+      const effortKey = idMatch[2].toLowerCase();
+      const meta = EFFORT_META[effortKey];
+      const baseName = label.replace(/\s*\([^)]+\)\s*$/, '').trim() || idMatch[1];
+      return { baseKey: idMatch[1].toLowerCase(), baseName, effortKey, effortLabel: meta.label, effortCn: meta.cn, effortOrder: meta.order, model: m };
+    }
+    return { baseKey: id.toLowerCase(), baseName: label, effortKey: '', effortLabel: '', effortCn: '', effortOrder: 99, model: m };
+  }
+
+  function classifyMainModelGroup(entry) {
+    const k = (entry.baseKey || '').toLowerCase();
+    const n = (entry.baseName || '').toLowerCase();
+    if (k.includes('orchestrator') || n.includes('orchestrator')) return 'Orchestrator 编排';
+    if (k.startsWith('gemini-4') || n.startsWith('gemini 4')) return 'Gemini 4';
+    if (k.includes('flash') || n.includes('flash')) return 'Gemini 3.8';
+    if (k.includes('claude') || n.includes('claude')) return 'Claude 5.5';
+    if (k.includes('gpt') || n.includes('gpt')) return 'GPT-OSS';
     return '其他模型';
   }
+
+  AG.groupMainModels = function groupMainModels(models, query = '', activeId = '', favSet = new Set()) {
+    const q = String(query || '').trim().toLowerCase();
+    const byBase = new Map();
+
+    for (const m of models || []) {
+      const parsed = parseModelBaseAndEffort(m);
+      if (!byBase.has(parsed.baseKey)) {
+        byBase.set(parsed.baseKey, {
+          baseKey: parsed.baseKey,
+          baseName: parsed.baseName,
+          variants: []
+        });
+      }
+      byBase.get(parsed.baseKey).variants.push({
+        id: m.id,
+        label: m.label,
+        effortKey: parsed.effortKey,
+        effortLabel: parsed.effortLabel,
+        effortCn: parsed.effortCn,
+        effortOrder: parsed.effortOrder
+      });
+    }
+
+    const entries = [];
+    for (const entry of byBase.values()) {
+      entry.variants.sort((a, b) => a.effortOrder - b.effortOrder);
+      if (q) {
+        const matchesBase = entry.baseName.toLowerCase().includes(q) || entry.baseKey.includes(q);
+        const matchesVariant = entry.variants.some(
+          (v) =>
+            v.id.toLowerCase().includes(q) ||
+            v.label.toLowerCase().includes(q) ||
+            v.effortLabel.toLowerCase().includes(q) ||
+            (v.effortCn && v.effortCn.includes(q))
+        );
+        if (!matchesBase && !matchesVariant) continue;
+      }
+      entry.activeVariant = entry.variants.find((v) => v.id === activeId) || null;
+      entry.isFav = entry.variants.some((v) => favSet.has(v.id));
+      entry.defaultVariant =
+        entry.activeVariant ||
+        entry.variants.find((v) => favSet.has(v.id)) ||
+        entry.variants.find((v) => v.effortKey === 'high') ||
+        entry.variants.find((v) => v.effortKey === 'xhigh') ||
+        entry.variants.find((v) => v.effortKey === 'medium') ||
+        entry.variants[0];
+      entries.push(entry);
+    }
+    return entries;
+  };
+
+  function positionModelEffortPopover(anchorRowEl) {
+    const popover = AG.els.modelPickerPopover;
+    const effortEl = AG.els.modelPickerEffortPopover;
+    if (!popover || !effortEl || effortEl.style.display === 'none') return;
+
+    const popRect = popover.getBoundingClientRect();
+    const effortW = effortEl.offsetWidth || 226;
+    const effortH = effortEl.offsetHeight || 180;
+
+    if (popRect.right + 8 + effortW > window.innerWidth - 12 && popRect.left - 8 - effortW > 12) {
+      effortEl.style.left = 'auto';
+      effortEl.style.right = 'calc(100% + 8px)';
+    } else {
+      effortEl.style.right = 'auto';
+      effortEl.style.left = 'calc(100% + 8px)';
+    }
+
+    let top = 0;
+    if (anchorRowEl) {
+      const rowRect = anchorRowEl.getBoundingClientRect();
+      top = Math.round(rowRect.top - popRect.top - 6);
+    }
+    const maxTop = Math.max(0, Math.round(popRect.height - effortH));
+    top = Math.max(0, Math.min(top, maxTop));
+    effortEl.style.bottom = 'auto';
+    effortEl.style.top = `${top}px`;
+  }
+
+  AG.closeModelEffortPopover = function closeModelEffortPopover() {
+    AG.state.modelPickerExpandedBase = '';
+    AG.state.modelPickerEffortIndex = 0;
+    if (AG.els.modelPickerEffortPopover) {
+      AG.els.modelPickerEffortPopover.style.display = 'none';
+      AG.els.modelPickerEffortPopover.innerHTML = '';
+    }
+    if (AG.els.modelPickerList) {
+      AG.els.modelPickerList.querySelectorAll('.mp-item.expanded').forEach((el) => el.classList.remove('expanded'));
+    }
+  };
+
+  AG.openModelEffortPopover = function openModelEffortPopover(baseKey, anchorRowEl = null) {
+    const entry = lastMainModelMap.get(baseKey);
+    const effortEl = AG.els.modelPickerEffortPopover;
+    if (!entry || !effortEl || entry.variants.length <= 1) {
+      AG.closeModelEffortPopover();
+      return;
+    }
+
+    const activeId = AG.getActiveModelId();
+    AG.state.modelPickerExpandedBase = baseKey;
+    const activeIdx = entry.variants.findIndex((v) => v.id === activeId);
+    AG.state.modelPickerEffortIndex = activeIdx >= 0 ? activeIdx : 0;
+
+    AG.els.modelPickerList.querySelectorAll('.mp-item').forEach((el) => {
+      el.classList.toggle('expanded', el.dataset.expandBase === baseKey);
+    });
+
+    const rowsHtml = entry.variants
+      .map((v, idx) => {
+        const isSelected = v.id === activeId;
+        const isKb = idx === AG.state.modelPickerEffortIndex;
+        const title = v.effortLabel || v.label;
+        const cn = v.effortCn ? `<span class="mp-effort-cn">${AG.escapeHtml(v.effortCn)}</span>` : '';
+        return `<div class="mp-effort-item ${isSelected ? 'selected' : ''} ${isKb ? 'kb-active' : ''}" data-pick-model="${AG.escapeHtml(v.id)}" data-effort-idx="${idx}">
+          <div class="mp-effort-main">
+            <div class="mp-effort-name-row">
+              <span class="mp-effort-name">${AG.escapeHtml(title)}</span>
+              ${cn}
+            </div>
+            <div class="mp-item-id">${AG.escapeHtml(v.id)}</div>
+          </div>
+          ${isSelected ? '<span class="mp-effort-check">✓</span>' : ''}
+        </div>`;
+      })
+      .join('');
+
+    effortEl.innerHTML = `
+      <div class="mp-effort-head">
+        <div class="mp-effort-head-title">${AG.escapeHtml(entry.baseName)}</div>
+        <div class="mp-effort-head-sub">选择思考强度以切换模型</div>
+      </div>
+      <div class="mp-effort-list">${rowsHtml}</div>
+    `;
+    effortEl.style.display = 'flex';
+
+    const rowEl =
+      anchorRowEl ||
+      Array.from(AG.els.modelPickerList.querySelectorAll('.mp-item')).find((el) => el.dataset.expandBase === baseKey) ||
+      null;
+    positionModelEffortPopover(rowEl);
+  };
 
   AG.renderModelPickerList = function renderModelPickerList(query = '') {
     const q = query.trim().toLowerCase();
     const activeId = AG.getActiveModelId();
     const favSet = new Set(AG.state.settings.favoriteModels || []);
 
-    const matched = (AG.state.models || []).filter((m) => {
-      if (!q) return true;
-      return m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q);
-    });
+    const matchedEntries = AG.groupMainModels(AG.state.models || [], q, activeId, favSet);
+    lastMainModelMap = new Map(matchedEntries.map((e) => [e.baseKey, e]));
 
-    if (matched.length === 0) {
+    if (matchedEntries.length === 0) {
       AG.els.modelPickerList.innerHTML = '<div class="mp-empty">未找到匹配模型</div>';
       AG.state.modelPickerIndex = 0;
+      AG.closeModelEffortPopover();
       return;
     }
 
     const groups = new Map();
     const shownInFavs = new Set();
     if (!q) {
-      const favs = matched.filter((m) => favSet.has(m.id));
+      const favs = matchedEntries.filter((e) => e.isFav);
       if (favs.length > 0) {
         groups.set('★ 常用收藏', favs);
-        for (const f of favs) shownInFavs.add(f.id);
+        for (const f of favs) shownInFavs.add(f.baseKey);
       }
     }
-    for (const m of matched) {
-      if (shownInFavs.has(m.id)) continue;
-      const fam = classifyModelFamily(m);
+    for (const entry of matchedEntries) {
+      if (shownInFavs.has(entry.baseKey)) continue;
+      const fam = classifyMainModelGroup(entry);
       if (!groups.has(fam)) groups.set(fam, []);
-      groups.get(fam).push(m);
+      groups.get(fam).push(entry);
     }
 
     const totalItems = Array.from(groups.values()).reduce((acc, arr) => acc + arr.length, 0);
     AG.state.modelPickerIndex = Math.max(0, Math.min(AG.state.modelPickerIndex, totalItems - 1));
 
+    const expandedBase = AG.state.modelPickerExpandedBase;
     let html = '';
     let flatIdx = 0;
     for (const [groupName, items] of groups.entries()) {
       html += `<div class="mp-group-label">${AG.escapeHtml(groupName)}</div>`;
-      for (const m of items) {
-        const isSelected = m.id === activeId;
+      for (const entry of items) {
+        const hasMultiple = entry.variants.length > 1;
+        const isSelected = Boolean(entry.activeVariant);
+        const isExpanded = hasMultiple && expandedBase === entry.baseKey;
         const isKbActive = flatIdx === AG.state.modelPickerIndex;
-        const isFav = favSet.has(m.id);
-        const ctxLim = AG.formatNumber(AG.getModelContextLimit(m.id));
-        html += `<div class="mp-item ${isSelected ? 'selected' : ''} ${isKbActive ? 'kb-active' : ''}" data-pick-model="${AG.escapeHtml(m.id)}" data-mp-idx="${flatIdx}">
+        const ctxLim = AG.formatNumber(AG.getModelContextLimit(entry.defaultVariant.id));
+        const activeEffortBadge =
+          isSelected && entry.activeVariant.effortLabel
+            ? `<span class="mp-effort-badge">${AG.escapeHtml(entry.activeVariant.effortLabel)}</span>`
+            : '';
+        const subtitle = hasMultiple
+          ? entry.variants.map((v) => v.effortLabel || v.label).join(' · ')
+          : entry.variants[0].effortLabel
+            ? `${entry.variants[0].effortLabel} · ${entry.variants[0].id}`
+            : entry.variants[0].id;
+        const actionAttr = hasMultiple
+          ? `data-expand-base="${AG.escapeHtml(entry.baseKey)}"`
+          : `data-pick-model="${AG.escapeHtml(entry.variants[0].id)}"`;
+        const chevronHtml = hasMultiple
+          ? '<span class="mp-chevron" title="选择思考强度"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 6 15 12 9 18"/></svg></span>'
+          : '';
+        html += `<div class="mp-item ${isSelected ? 'selected' : ''} ${isExpanded ? 'expanded' : ''} ${isKbActive ? 'kb-active' : ''}" ${actionAttr} data-mp-idx="${flatIdx}">
           <div class="mp-item-main">
             <div class="mp-item-label-row">
-              <span class="mp-item-label">${AG.escapeHtml(m.label)}</span>
+              <span class="mp-item-label">${AG.escapeHtml(entry.baseName)}</span>
+              ${activeEffortBadge}
               <span class="mp-ctx-tag" title="上下文窗口上限">${ctxLim}</span>
             </div>
-            <div class="mp-item-id">${AG.escapeHtml(m.id)}</div>
+            <div class="mp-item-id">${AG.escapeHtml(subtitle)}</div>
           </div>
-          <button class="mp-fav-btn ${isFav ? 'fav' : ''}" data-toggle-fav-model="${AG.escapeHtml(m.id)}" title="${isFav ? '取消收藏' : '加入收藏'}">${isFav ? '★' : '☆'}</button>
+          <div class="mp-item-right">
+            <button class="mp-fav-btn ${entry.isFav ? 'fav' : ''}" data-toggle-fav-base="${AG.escapeHtml(entry.baseKey)}" title="${entry.isFav ? '取消收藏' : '加入收藏'}">${entry.isFav ? '★' : '☆'}</button>
+            ${chevronHtml}
+          </div>
         </div>`;
         flatIdx++;
       }
@@ -107,9 +301,24 @@
     AG.els.modelPickerList.innerHTML = html;
     const kbEl = AG.els.modelPickerList.querySelector('.mp-item.kb-active');
     if (kbEl) kbEl.scrollIntoView({ block: 'nearest' });
+
+    if (expandedBase && lastMainModelMap.has(expandedBase) && lastMainModelMap.get(expandedBase).variants.length > 1) {
+      AG.openModelEffortPopover(expandedBase);
+    } else if (expandedBase) {
+      AG.closeModelEffortPopover();
+    }
   };
 
   AG.moveModelPickerSelection = function moveModelPickerSelection(delta) {
+    if (AG.state.modelPickerExpandedBase && AG.els.modelPickerEffortPopover?.style.display === 'flex') {
+      const eItems = AG.els.modelPickerEffortPopover.querySelectorAll('.mp-effort-item');
+      if (eItems.length === 0) return;
+      AG.state.modelPickerEffortIndex = (AG.state.modelPickerEffortIndex + delta + eItems.length) % eItems.length;
+      eItems.forEach((el, idx) => el.classList.toggle('kb-active', idx === AG.state.modelPickerEffortIndex));
+      const activeEl = eItems[AG.state.modelPickerEffortIndex];
+      if (activeEl) activeEl.scrollIntoView({ block: 'nearest' });
+      return;
+    }
     const items = AG.els.modelPickerList.querySelectorAll('.mp-item');
     if (items.length === 0) return;
     AG.state.modelPickerIndex = (AG.state.modelPickerIndex + delta + items.length) % items.length;
@@ -119,10 +328,22 @@
   };
 
   AG.confirmModelPickerSelection = function confirmModelPickerSelection() {
+    if (AG.state.modelPickerExpandedBase && AG.els.modelPickerEffortPopover?.style.display === 'flex') {
+      const eEl =
+        AG.els.modelPickerEffortPopover.querySelector('.mp-effort-item.kb-active') ||
+        AG.els.modelPickerEffortPopover.querySelector('.mp-effort-item');
+      if (eEl?.dataset.pickModel) {
+        AG.selectModel(eEl.dataset.pickModel);
+      }
+      return;
+    }
     const activeEl =
       AG.els.modelPickerList.querySelector('.mp-item.kb-active') ||
       AG.els.modelPickerList.querySelector('.mp-item');
-    if (activeEl?.dataset.pickModel) {
+    if (!activeEl) return;
+    if (activeEl.dataset.expandBase) {
+      AG.openModelEffortPopover(activeEl.dataset.expandBase, activeEl);
+    } else if (activeEl.dataset.pickModel) {
       AG.selectModel(activeEl.dataset.pickModel);
     }
   };
@@ -135,6 +356,7 @@
       AG.closeAllPopovers('model');
       AG.els.modelPickerSearch.value = '';
       AG.state.modelPickerIndex = 0;
+      AG.closeModelEffortPopover();
       AG.renderModelPickerList('');
       AG.els.modelPickerPopover.style.display = 'flex';
       setTimeout(() => AG.els.modelPickerSearch.focus(), 20);
@@ -142,6 +364,7 @@
   };
 
   AG.closeModelPicker = function closeModelPicker() {
+    AG.closeModelEffortPopover();
     AG.els.modelPickerPopover.style.display = 'none';
   };
 
@@ -157,6 +380,20 @@
     AG.updateComposerControls();
     AG.closeModelPicker();
     AG.showToast(`已切换模型：${AG.getModelLabel(modelId)}`);
+  };
+
+  AG.toggleFavoriteMainModel = async function toggleFavoriteMainModel(baseKey) {
+    const entry = lastMainModelMap.get(baseKey);
+    if (!entry) return;
+    const favs = new Set(AG.state.settings.favoriteModels || []);
+    const hasAny = entry.variants.some((v) => favs.has(v.id));
+    if (hasAny) {
+      for (const v of entry.variants) favs.delete(v.id);
+    } else if (entry.defaultVariant?.id) {
+      favs.add(entry.defaultVariant.id);
+    }
+    AG.state.settings = await AG.api.saveSettings({ favoriteModels: Array.from(favs) });
+    AG.renderModelPickerList(AG.els.modelPickerSearch.value);
   };
 
   AG.toggleFavoriteModel = async function toggleFavoriteModel(modelId) {

@@ -45,6 +45,12 @@ contextBridge.exposeInMainWorld('antigravityAPI', {
   updateAccountMeta: (accountId, patch) => ipcRenderer.invoke('accounts:update', { accountId, patch }),
   deleteAccount: (accountId) => ipcRenderer.invoke('accounts:delete', accountId),
   logoutCurrentAccount: (opts) => ipcRenderer.invoke('accounts:logout', opts),
+  refreshAllAccountQuotas: (opts) => ipcRenderer.invoke('accounts:refresh-all-quotas', opts),
+  onAccountsRefreshProgress: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('accounts:refresh-progress', listener);
+    return () => ipcRenderer.removeListener('accounts:refresh-progress', listener);
+  },
   copyAccountRt: (accountId) => ipcRenderer.invoke('accounts:copy-rt', accountId),
   exportAccountsBackup: () => ipcRenderer.invoke('accounts:export'),
   importAccountsFile: () => ipcRenderer.invoke('accounts:import-file'),
@@ -111,6 +117,8 @@ contextBridge.exposeInMainWorld('antigravityAPI', {
   openExternal: (url) => ipcRenderer.invoke('shell:open-external', url),
   showInFolder: (filePath) => ipcRenderer.invoke('shell:show-in-folder', filePath),
   openFile: (filePath) => ipcRenderer.invoke('shell:open-file', filePath),
+  createDesktopShortcut: () => ipcRenderer.invoke('app:create-desktop-shortcut'),
+  getDesktopShortcutStatus: () => ipcRenderer.invoke('app:get-desktop-shortcut-status'),
   notify: (title, body) => ipcRenderer.invoke('app:notify', { title, body }),
 
   // Mobile Remote Bridge

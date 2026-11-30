@@ -65,6 +65,11 @@
     notifiedRunIds: new Set(),
     attachedImages: [], // { path, name, previewUrl }
     quota: null,
+    accountsState: null,
+    accountsLoading: false,
+    accountsBusy: false,
+    accountsRefreshProgress: null,
+    mobileAccRtOpen: false,
     apkAvailable: false,
     serverAppVersion: null,
     browserWebHash: '',
@@ -2667,6 +2672,25 @@
       if ($('m-sheet').classList.contains('open') && state.sheetTab === 'status') {
         renderSheetContent();
       }
+    } else if (evt.event === 'accounts:refresh-progress') {
+      state.accountsRefreshProgress = evt.total ? { current: evt.current, total: evt.total } : null;
+      if (Array.isArray(evt.accounts) && state.accountsState) {
+        state.accountsState = { ...state.accountsState, accounts: evt.accounts };
+      }
+      renderDrawerAccountCard();
+      if ($('m-accounts-modal')?.style.display === 'flex') {
+        renderMobileAccountsModal();
+      }
+    } else if (evt.event === 'accounts:updated' && evt.state && evt.state.ok) {
+      state.accountsRefreshProgress = null;
+      state.accountsState = evt.state;
+      renderDrawerAccountCard();
+      if ($('m-accounts-modal')?.style.display === 'flex') {
+        renderMobileAccountsModal();
+      }
+      if ($('m-sheet').classList.contains('open') && state.sheetTab === 'status') {
+        renderSheetContent();
+      }
     } else if (evt.event === 'models:updated' && Array.isArray(evt.models) && evt.models.length > 0) {
       state.models = evt.models;
       updateRunningIndicators();
@@ -2955,9 +2979,11 @@
       saveOfflineCacheSnapshot();
       processPendingSharePayload().catch(() => {});
       renderDrawerList();
+      renderDrawerAccountCard();
       renderDrawerQuota();
       renderDrawerHostSwitcher();
       updateRunningIndicators();
+      refreshMobileAccounts(true);
       syncNativeBackgroundConfig();
       if (Native && state.keepAlive && typeof Native.setKeepAlive === 'function') {
         Native.setKeepAlive(true);
@@ -5012,6 +5038,481 @@
     updateMobileBatchBarUI();
   }
 
+  // =========================================================================
+  // Mobile Account Switching (synced with Desktop AccountManager)
+  // =========================================================================
+  const M_ACC_GRADIENTS = [
+    'linear-gradient(135deg, #6366f1, #38bdf8)',
+    'linear-gradient(135deg, #ec4899, #f97316)',
+    'linear-gradient(135deg, #10b981, #14b8a6)',
+    'linear-gradient(135deg, #8b5cf6, #d946ef)',
+    'linear-gradient(135deg, #f59e0b, #ef4444)',
+    'linear-gradient(135deg, #0ea5e9, #2563eb)'
+  ];
+
+  function mAccHash(str) {
+    const s = String(str || '');
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function mAccAvatarBg(seed) {
+    return M_ACC_GRADIENTS[mAccHash(seed || 'acc') % M_ACC_GRADIENTS.length];
+  }
+
+  function mAccTitle(acc) {
+    if (!acc) return '未登录账号';
+    return acc.label || acc.email || acc.name || (acc.rtPreview ? `RT ${acc.rtPreview}` : '未命名账号');
+  }
+
+  function mAccInitial(acc) {
+    const raw = String(acc?.label || acc?.name || acc?.email || '').trim();
+    return raw ? (Array.from(raw)[0] || '?').toUpperCase() : '?';
+  }
+
+  function mAccAuthBadge(method) {
+    const m = String(method || '').toLowerCase();
+    if (m === 'enterprise') return '企业版';
+    return '个人版';
+  }
+
+  const M_GEM_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M12 2C12 7.5 7.5 12 2 12H12V2Z" fill="#ea4335"/><path d="M12 2C12 7.5 16.5 12 22 12H12V2Z" fill="#fbbc05"/><path d="M12 22C12 16.5 16.5 12 22 12H12V22Z" fill="#34a853"/><path d="M12 22C12 16.5 7.5 12 2 12H12V22Z" fill="#4285f4"/></svg>';
+  const M_CLAUDE_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg>';
+  const M_CLOCK_SVG = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>';
+
+  function mAccQuotaSummary(quota) {
+    if (!quota || !quota.ok || !Array.isArray(quota.groups) || quota.groups.length === 0) return null;
+    const gem = quota.groups.find((g) => /gemini/i.test(g.name || '')) || quota.groups[0];
+    const claude = quota.groups.find((g) => /claude|gpt/i.test(g.name || '')) || null;
+    const bucket = (g, win) => {
+      const b = (g?.buckets || []).find((x) => x.window === win);
+      if (!b || typeof b.remaining_fraction !== 'number') return null;
+      return {
+        pct: Math.max(0, Math.min(100, Math.round(b.remaining_fraction * 100))),
+        resetTime: b.reset_time || ''
+      };
+    };
+    const g5 = bucket(gem, '5h');
+    const gW = bucket(gem, 'weekly');
+    const c5 = claude ? bucket(claude, '5h') : null;
+    const cW = claude ? bucket(claude, 'weekly') : null;
+    return {
+      gem5h: g5 ? g5.pct : null,
+      gemWk: gW ? gW.pct : null,
+      gem5hReset: g5?.resetTime || '',
+      gemWkReset: gW?.resetTime || '',
+      claude5h: c5 ? c5.pct : null,
+      claudeWk: cW ? cW.pct : null,
+      claude5hReset: c5?.resetTime || '',
+      claudeWkReset: cW?.resetTime || '',
+      credits: quota.credits ? Number(quota.credits.remaining || 0) : null,
+      fetchedAt: quota.fetchedAt || 0
+    };
+  }
+
+  function mAccResetShort(iso) {
+    if (!iso || String(iso).startsWith('1970-')) return '';
+    const diff = Date.parse(iso) - Date.now();
+    if (!diff || Number.isNaN(diff) || diff <= 0) return '';
+    const mins = Math.ceil(diff / 60000);
+    if (mins >= 1440) return `${Math.floor(mins / 1440)}d ${Math.floor((mins % 1440) / 60)}h`;
+    if (mins >= 60) return `${Math.floor(mins / 60)}h ${mins % 60}m`;
+    return `${mins}m`;
+  }
+
+  function mRenderQuotaBarCard(kind, label, pct, resetIso, windowType) {
+    if (pct === null || pct === undefined) return '';
+    const lvl = pct < 20 ? 'q-low' : pct < 50 ? 'q-mid' : 'q-ok';
+    const resetTxt = mAccResetShort(resetIso);
+    const resetHtml = resetTxt
+      ? `<span class="m-acc-q-reset ${windowType === 'weekly' ? 'is-weekly' : 'is-5h'}">${M_CLOCK_SVG}<span>${esc(resetTxt)}</span></span>`
+      : '<span class="m-acc-q-reset is-na">N/A</span>';
+    return `<div class="m-acc-q-card">
+      <span class="m-acc-q-icon">${kind === 'claude' ? M_CLAUDE_SVG : M_GEM_SVG}</span>
+      <span class="m-acc-q-name">${esc(label)}</span>
+      ${resetHtml}
+      <span class="m-acc-q-pct ${lvl}">${pct}%</span>
+      <div class="m-acc-q-track"><div class="m-acc-q-fill ${lvl}" style="width:${pct}%"></div></div>
+    </div>`;
+  }
+
+  function renderDrawerAccountCard() {
+    const av = $('d-acc-avatar');
+    const nameEl = $('d-acc-name');
+    const subEl = $('d-acc-sub');
+    const cntEl = $('d-acc-count');
+    if (!av || !nameEl || !subEl) return;
+
+    const st = state.accountsState;
+    const cur = st?.current;
+    const count = Array.isArray(st?.accounts) ? st.accounts.length : 0;
+
+    if (cntEl) {
+      if (count > 0) {
+        cntEl.style.display = 'inline-flex';
+        cntEl.textContent = String(count);
+      } else {
+        cntEl.style.display = 'none';
+      }
+    }
+
+    if (!st && state.accountsLoading) {
+      av.textContent = '…';
+      av.classList.remove('logged-out');
+      nameEl.textContent = '账号读取中…';
+      subEl.textContent = '同步电脑端凭证状态';
+      return;
+    }
+
+    if (state.accountsBusy) {
+      nameEl.textContent = '正在切换账号…';
+      subEl.textContent = '校验凭证并刷新额度中';
+      return;
+    }
+
+    if (cur?.loggedIn) {
+      av.textContent = mAccInitial(cur);
+      av.style.background = mAccAvatarBg(cur.email || cur.label || cur.rtPreview);
+      av.classList.remove('logged-out');
+      nameEl.textContent = mAccTitle(cur);
+      subEl.textContent = cur.label && cur.email ? cur.email : `${mAccAuthBadge(cur.authMethod)} · 点击切换账号`;
+    } else {
+      av.textContent = '!';
+      av.style.background = '';
+      av.classList.add('logged-out');
+      nameEl.textContent = '未登录账号';
+      subEl.textContent = count > 0 ? `账号库有 ${count} 个可切换` : '点击使用 RT 登录';
+    }
+  }
+
+  async function refreshMobileAccounts(silent = true) {
+    if (!state.host?.url || state.offlineMode) return null;
+    if (!silent) {
+      state.accountsLoading = true;
+      renderDrawerAccountCard();
+      if ($('m-accounts-modal')?.style.display === 'flex') renderMobileAccountsModal();
+    }
+    try {
+      const res = await apiFetch('/api/accounts', { timeoutMs: 12000 });
+      if (res && res.ok) {
+        state.accountsState = res;
+      }
+      return res;
+    } catch (err) {
+      if (!silent) showToast(`读取账号列表失败：${err.message}`, true);
+      return null;
+    } finally {
+      state.accountsLoading = false;
+      renderDrawerAccountCard();
+      if ($('m-accounts-modal')?.style.display === 'flex') renderMobileAccountsModal();
+      if ($('m-sheet')?.classList.contains('open') && state.sheetTab === 'status') renderSheetContent();
+    }
+  }
+
+  function openMobileAccountsModal() {
+    closeDrawer();
+    closeSheet();
+    const modal = $('m-accounts-modal');
+    if (!modal) return;
+    modal.style.display = 'flex';
+    renderMobileAccountsModal();
+    refreshMobileAccounts(false);
+  }
+
+  function closeMobileAccountsModal() {
+    const modal = $('m-accounts-modal');
+    if (modal) modal.style.display = 'none';
+  }
+
+  function renderMobileAccountsModal() {
+    const body = $('m-acc-body');
+    const sub = $('m-acc-sub');
+    if (!body) return;
+
+    const st = state.accountsState;
+    const cur = st?.current;
+    const accounts = Array.isArray(st?.accounts) ? st.accounts : [];
+    const busy = Boolean(state.accountsBusy);
+
+    if (sub) {
+      sub.textContent = cur?.loggedIn
+        ? `当前：${mAccTitle(cur)} · 共 ${accounts.length} 个已保存账号`
+        : `未登录 · 共 ${accounts.length} 个已保存账号`;
+    }
+
+    if (!st && state.accountsLoading) {
+      body.innerHTML = '<div class="s-card" style="text-align:center;color:var(--text-muted)">正在从电脑端读取账号列表…</div>';
+      return;
+    }
+
+    const bannerHtml = cur?.loggedIn
+      ? `<div class="m-acc-banner">
+          <div class="m-acc-banner-left">
+            <div class="d-acc-avatar" style="background:${mAccAvatarBg(cur.email || cur.label || cur.rtPreview)}">${esc(mAccInitial(cur))}</div>
+            <div class="m-acc-body">
+              <div class="m-acc-title-row">
+                <span class="m-acc-title">${esc(mAccTitle(cur))}</span>
+                <span class="m-acc-pill ok">当前生效</span>
+              </div>
+              <div class="m-acc-meta">${esc((cur.email && cur.label ? cur.email + ' · ' : '') + mAccAuthBadge(cur.authMethod) + (cur.rtPreview ? ' · RT ' + cur.rtPreview : ''))}</div>
+            </div>
+          </div>
+          ${!cur.savedInVault ? `<button class="m-acc-sw-btn" data-m-acc-import="1" type="button" ${busy ? 'disabled' : ''}>保存到库</button>` : ''}
+        </div>`
+      : `<div class="m-acc-banner">
+          <div class="m-acc-banner-left">
+            <div class="d-acc-avatar logged-out">!</div>
+            <div class="m-acc-body">
+              <div class="m-acc-title">当前未登录 Antigravity</div>
+              <div class="m-acc-meta">点击下方账号一键切换，或粘贴 RT 登录</div>
+            </div>
+          </div>
+        </div>`;
+
+    const listHtml =
+      accounts.length === 0
+        ? '<div class="s-card" style="color:var(--text-muted);font-size:12.5px">电脑端账号库暂无已保存账号。你可以在电脑端添加，或点击下方「使用 RT 登录」。</div>'
+        : accounts
+            .map((a) => {
+              const title = mAccTitle(a);
+              const subText = a.label && a.email ? a.email : (a.rtPreview ? `RT: ${a.rtPreview}` : mAccAuthBadge(a.authMethod));
+              const qs = mAccQuotaSummary(a.quota);
+              const metaPills = [`<span class="m-acc-pill">${esc(mAccAuthBadge(a.authMethod))}</span>`];
+              if (qs && qs.credits !== null && qs.credits > 0) {
+                metaPills.push(`<span class="m-acc-pill">积分 ${fmtNum(qs.credits)}</span>`);
+              }
+              if (a.status === 'error') {
+                metaPills.push('<span class="m-acc-pill err">上次校验异常</span>');
+              }
+              const qCards = qs
+                ? [
+                    mRenderQuotaBarCard('gemini', 'Gemini 5H', qs.gem5h, qs.gem5hReset, '5h'),
+                    mRenderQuotaBarCard('claude', 'Claude 5H', qs.claude5h, qs.claude5hReset, '5h'),
+                    mRenderQuotaBarCard('gemini', 'Gemini 周配额', qs.gemWk, qs.gemWkReset, 'weekly'),
+                    mRenderQuotaBarCard('claude', 'Claude 周配额', qs.claudeWk, qs.claudeWkReset, 'weekly')
+                  ].filter(Boolean)
+                : [];
+              const quotaGridHtml = qCards.length > 0
+                ? `<div class="m-acc-q-grid">${qCards.join('')}</div>`
+                : '<div style="font-size:11px;color:var(--text-muted)">暂无额度数据 · 点击上方按钮一键刷新</div>';
+              const btnHtml = a.isActive
+                ? '<span class="m-acc-pill ok">使用中</span>'
+                : `<button class="m-acc-sw-btn" data-m-acc-switch="${esc(a.id)}" type="button" ${busy ? 'disabled' : ''}>${busy ? '处理中…' : '切换'}</button>`;
+              return `<div class="m-acc-card ${a.isActive ? 'active' : ''}">
+                <div class="m-acc-card-top">
+                  <div class="d-acc-avatar" style="background:${mAccAvatarBg(a.email || a.label || a.id)}">${esc(mAccInitial(a))}</div>
+                  <div class="m-acc-body">
+                    <div class="m-acc-title-row"><span class="m-acc-title">${esc(title)}</span>${metaPills.join('')}</div>
+                    <div class="m-acc-meta">${esc(subText)}</div>
+                  </div>
+                  ${btnHtml}
+                </div>
+                ${quotaGridHtml}
+              </div>`;
+            })
+            .join('');
+
+    const prog = state.accountsRefreshProgress;
+    const refreshAllBtnHtml =
+      accounts.length > 0
+        ? `<button class="c-btn-primary" data-m-acc-refresh-all="1" type="button" ${busy ? 'disabled' : ''} style="width:100%;height:38px;font-size:13px">${
+            prog ? `正在刷新全部额度 (${prog.current}/${prog.total})…` : '一键刷新所有账号额度'
+          }</button>`
+        : '';
+
+    const rtSectionHtml = state.mobileAccRtOpen
+      ? `<div class="m-acc-rt-card">
+          <div class="s-row">
+            <strong style="font-size:13px">🔑 使用 Refresh Token (RT) 登录</strong>
+            <button class="d-link-btn" data-m-acc-toggle-rt="0" type="button">收起</button>
+          </div>
+          <textarea id="m-acc-rt-input" rows="3" placeholder="粘贴 1//... 或 邮箱----1//..."></textarea>
+          <input class="s-input" id="m-acc-rt-label" type="text" placeholder="备注名称（可选，如：主号 / 备用号）" />
+          <button class="c-btn-primary" id="btn-m-acc-rt-submit" type="button" ${busy ? 'disabled' : ''} style="height:38px;font-size:13px">${busy ? '登录校验中…' : 'RT 登录并切换'}</button>
+        </div>`
+      : `<button class="c-btn-sec" data-m-acc-toggle-rt="1" type="button" style="width:100%;height:40px;font-size:13px">🔑 使用 Refresh Token (RT) 登录新账号</button>`;
+
+    body.innerHTML = `<div class="m-acc-wrap">
+      ${bannerHtml}
+      ${refreshAllBtnHtml}
+      <div class="s-sec-title" style="margin-top:2px">已保存账号 (${accounts.length})</div>
+      <div style="display:flex;flex-direction:column;gap:8px">${listHtml}</div>
+      ${rtSectionHtml}
+    </div>`;
+  }
+
+  async function switchMobileAccount(accountId, { verify = true, force = false } = {}) {
+    if (!accountId || state.accountsBusy) return;
+    state.accountsBusy = true;
+    renderDrawerAccountCard();
+    renderMobileAccountsModal();
+    try {
+      const res = await apiFetch('/api/accounts/switch', {
+        method: 'POST',
+        body: { accountId, verify, rollbackOnFail: verify, force },
+        timeoutMs: 30000
+      });
+      if (res?.needConfirmRunning) {
+        state.accountsBusy = false;
+        renderDrawerAccountCard();
+        renderMobileAccountsModal();
+        const ok = await showConfirm('确认切换账号', res.error || '电脑端有任务正在运行，切换账号可能影响进行中的请求，确定继续吗？', '继续切换');
+        if (ok) await switchMobileAccount(accountId, { verify, force: true });
+        return;
+      }
+      if (res?.state) state.accountsState = res.state;
+      if (!res?.ok) {
+        const rb = res?.rolledBack ? '（已自动恢复原账号）' : '';
+        showToast(`切换失败${rb}：${res?.error || '未知错误'}`, true);
+        if (verify && res?.rolledBack) {
+          state.accountsBusy = false;
+          renderDrawerAccountCard();
+          renderMobileAccountsModal();
+          const forceOk = await showConfirm('在线校验未通过', `${res?.error || 'RT 校验失败'}\n\n是否跳过在线校验并强制写入凭证？`, '强制切换');
+          if (forceOk) await switchMobileAccount(accountId, { verify: false, force: true });
+        }
+        return;
+      }
+      if (res.quota && res.quota.ok) {
+        state.quota = res.quota;
+        renderDrawerQuota();
+      } else {
+        refreshQuota();
+      }
+      showToast(`已切换账号：${mAccTitle(res.account)}`);
+    } catch (err) {
+      showToast(`切换账号失败：${err.message}`, true);
+    } finally {
+      state.accountsBusy = false;
+      renderDrawerAccountCard();
+      renderMobileAccountsModal();
+      if ($('m-sheet')?.classList.contains('open') && state.sheetTab === 'status') renderSheetContent();
+    }
+  }
+
+  async function refreshAllMobileAccountQuotas(force = false) {
+    if (state.accountsBusy) return;
+    const total = Array.isArray(state.accountsState?.accounts) ? state.accountsState.accounts.length : 0;
+    if (total === 0) {
+      showToast('账号库暂无可刷新的账号', true);
+      return;
+    }
+    state.accountsBusy = true;
+    state.accountsRefreshProgress = { current: 0, total };
+    renderDrawerAccountCard();
+    renderMobileAccountsModal();
+    try {
+      const res = await apiFetch('/api/accounts/refresh-all-quotas', {
+        method: 'POST',
+        body: { force },
+        timeoutMs: Math.max(45000, total * 25000)
+      });
+      if (res?.needConfirmRunning) {
+        state.accountsBusy = false;
+        state.accountsRefreshProgress = null;
+        renderDrawerAccountCard();
+        renderMobileAccountsModal();
+        const ok = await showConfirm('确认刷新全部账号额度', res.error || '电脑端有任务正在运行，刷新全部额度会短暂切换凭证，确定继续吗？', '继续刷新');
+        if (ok) await refreshAllMobileAccountQuotas(true);
+        return;
+      }
+      if (res?.state) state.accountsState = res.state;
+      if (!res?.ok) {
+        showToast(res?.error || '批量刷新额度失败', true);
+        return;
+      }
+      if (res.activeQuota && res.activeQuota.ok) {
+        state.quota = res.activeQuota;
+        renderDrawerQuota();
+      }
+      const msg =
+        res.failed > 0
+          ? `全部额度刷新完成：成功 ${res.succeeded} 个，失败 ${res.failed} 个`
+          : `已刷新全部 ${res.succeeded} 个账号的实时额度`;
+      showToast(msg, res.failed > 0 && res.succeeded === 0);
+    } catch (err) {
+      showToast(`刷新全部额度失败：${err.message}`, true);
+    } finally {
+      state.accountsBusy = false;
+      state.accountsRefreshProgress = null;
+      renderDrawerAccountCard();
+      renderMobileAccountsModal();
+      if ($('m-sheet')?.classList.contains('open') && state.sheetTab === 'status') renderSheetContent();
+    }
+  }
+
+  async function importCurrentMobileAccount() {
+    if (state.accountsBusy) return;
+    state.accountsBusy = true;
+    renderMobileAccountsModal();
+    try {
+      const res = await apiFetch('/api/accounts/import-current', { method: 'POST', body: {}, timeoutMs: 15000 });
+      if (res?.state) state.accountsState = res.state;
+      if (!res?.ok) {
+        showToast(res?.error || '保存当前账号失败', true);
+        return;
+      }
+      showToast(`已保存当前账号：${mAccTitle(res.account)}`);
+    } catch (err) {
+      showToast(`保存失败：${err.message}`, true);
+    } finally {
+      state.accountsBusy = false;
+      renderDrawerAccountCard();
+      renderMobileAccountsModal();
+    }
+  }
+
+  async function submitMobileRtLogin(force = false, verify = true) {
+    const inp = $('m-acc-rt-input');
+    const lblInp = $('m-acc-rt-label');
+    const rawInput = String(inp?.value || '').trim();
+    const label = String(lblInp?.value || '').trim();
+    if (!rawInput) {
+      showToast('请先粘贴有效的 Refresh Token', true);
+      return;
+    }
+    state.accountsBusy = true;
+    renderDrawerAccountCard();
+    renderMobileAccountsModal();
+    try {
+      const res = await apiFetch('/api/accounts/login-rt', {
+        method: 'POST',
+        body: { input: rawInput, label, verify, rollbackOnFail: verify, force },
+        timeoutMs: 35000
+      });
+      if (res?.needConfirmRunning) {
+        state.accountsBusy = false;
+        renderMobileAccountsModal();
+        const ok = await showConfirm('确认 RT 登录并切换', res.error || '电脑端有任务正在运行，确定继续切换吗？', '继续登录');
+        if (ok) await submitMobileRtLogin(true, verify);
+        return;
+      }
+      if (res?.state) state.accountsState = res.state;
+      if (!res?.ok) {
+        showToast(`RT 登录失败：${res?.error || '未知错误'}`, true);
+        return;
+      }
+      state.mobileAccRtOpen = false;
+      if (res.quota && res.quota.ok) {
+        state.quota = res.quota;
+        renderDrawerQuota();
+      } else {
+        refreshQuota();
+      }
+      showToast(`RT 登录成功：${mAccTitle(res.account)}`);
+    } catch (err) {
+      showToast(`RT 登录异常：${err.message}`, true);
+    } finally {
+      state.accountsBusy = false;
+      renderDrawerAccountCard();
+      renderMobileAccountsModal();
+    }
+  }
+
   function pickQuotaGroup() {
     const groups = state.quota?.groups || [];
     if (groups.length === 0) return null;
@@ -6417,6 +6918,7 @@
         ${outHtml}`;
     } else if (tab === 'status') {
       if (!state.quota) refreshQuota();
+      if (!state.accountsState) refreshMobileAccounts(true);
       const info = computeContextInfo();
       const canCompact = Boolean(state.activeConv?.messages?.length > 0 && !state.activeRuns[state.activeConv.id]);
       const ctxCls = info.pct >= 80 ? 'low' : info.pct >= 50 ? 'mid' : 'accent';
@@ -6439,7 +6941,29 @@
         )
         .join('');
 
+      const curAcc = state.accountsState?.current;
+      const accCount = Array.isArray(state.accountsState?.accounts) ? state.accountsState.accounts.length : 0;
+      const accTitle = curAcc?.loggedIn ? mAccTitle(curAcc) : '未登录账号';
+      const accSub = curAcc?.loggedIn
+        ? `${curAcc.label && curAcc.email ? `${curAcc.email} · ` : ''}${mAccAuthBadge(curAcc.authMethod)}${accCount > 0 ? ` · 共 ${accCount} 个账号` : ''}`
+        : (accCount > 0 ? `账号库有 ${accCount} 个账号可一键切换` : '点击切换或使用 RT 登录');
+
       body.innerHTML = `
+        <div>
+          <div class="s-sec-title">当前账号</div>
+          <div class="s-card">
+            <div class="s-row" style="gap:10px">
+              <div style="display:flex;align-items:center;gap:9px;min-width:0;flex:1">
+                <div class="d-acc-avatar ${curAcc?.loggedIn ? '' : 'logged-out'}" style="${curAcc?.loggedIn ? `background:${mAccAvatarBg(curAcc.email || curAcc.label || curAcc.rtPreview)}` : ''}">${esc(curAcc?.loggedIn ? mAccInitial(curAcc) : '!')}</div>
+                <div style="min-width:0;flex:1">
+                  <div style="font-size:13px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(accTitle)}</div>
+                  <div style="font-size:11px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(accSub)}</div>
+                </div>
+              </div>
+              <button class="m-acc-sw-btn" id="btn-s-switch-account" type="button">切换账号</button>
+            </div>
+          </div>
+        </div>
         <div>
           <div class="s-sec-title">当前上下文窗口</div>
           <div class="s-card">
@@ -7312,6 +7836,7 @@
         $('m-lightbox')?.style.display === 'flex' ||
         $('m-fleet-modal')?.style.display === 'flex' ||
         $('m-model-modal')?.style.display === 'flex' ||
+        $('m-accounts-modal')?.style.display === 'flex' ||
         $('m-templates-modal')?.style.display === 'flex';
       const inHorizScroll = Boolean(e.target.closest('pre, .md-table-wrap, .m-quick-chips, .m-attach-strip'));
       // Avoid Android 10+ system back gesture zone (sx < 18) and horizontal code/table scrollers
@@ -7361,6 +7886,10 @@
     }
     if ($('m-model-modal').style.display === 'flex') {
       closeModelPicker();
+      return 'handled';
+    }
+    if ($('m-accounts-modal')?.style.display === 'flex') {
+      closeMobileAccountsModal();
       return 'handled';
     }
     if ($('m-fleet-modal').style.display === 'flex') {
@@ -7915,6 +8444,37 @@
     $('m-confirm-modal').onclick = (e) => {
       if (e.target === $('m-confirm-modal')) closeConfirm(false);
     };
+    $('d-account-box')?.addEventListener('click', () => openMobileAccountsModal());
+    $('btn-d-switch-account')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openMobileAccountsModal();
+    });
+    $('btn-m-close-acc')?.addEventListener('click', closeMobileAccountsModal);
+    $('btn-m-acc-refresh')?.addEventListener('click', () => refreshMobileAccounts(false));
+    $('m-acc-body')?.addEventListener('click', async (e) => {
+      if (e.target.closest('[data-m-acc-refresh-all]')) {
+        await refreshAllMobileAccountQuotas(false);
+        return;
+      }
+      const swBtn = e.target.closest('[data-m-acc-switch]');
+      if (swBtn) {
+        await switchMobileAccount(swBtn.dataset.mAccSwitch);
+        return;
+      }
+      if (e.target.closest('[data-m-acc-import]')) {
+        await importCurrentMobileAccount();
+        return;
+      }
+      const toggleRt = e.target.closest('[data-m-acc-toggle-rt]');
+      if (toggleRt) {
+        state.mobileAccRtOpen = toggleRt.dataset.mAccToggleRt === '1';
+        renderMobileAccountsModal();
+        return;
+      }
+      if (e.target.closest('#btn-m-acc-rt-submit')) {
+        await submitMobileRtLogin(false, true);
+      }
+    });
     $('btn-d-refresh-quota').onclick = () => refreshQuota();
     $('btn-d-theme').onclick = () => applyTheme(state.theme === 'dark' ? 'light' : 'dark');
 
@@ -8104,6 +8664,10 @@
           workerRow.dataset.workerName || '',
           workerRow.dataset.workerRole || 'Worker'
         );
+        return;
+      }
+      if (e.target.id === 'btn-s-switch-account') {
+        openMobileAccountsModal();
         return;
       }
       if (e.target.id === 'btn-s-refresh-models') {

@@ -627,17 +627,32 @@ ipcMain.handle('quota:get', async () => {
   return res;
 });
 
+function broadcastAccountsStateToMobile(state, quota = null) {
+  if (!mobileBridge || !mobileBridge.running) return;
+  if (state && state.ok) {
+    mobileBridge.broadcastWs({ event: 'accounts:updated', state });
+  }
+  if (quota && quota.ok) {
+    mobileBridge._cachedQuota = quota;
+    mobileBridge.broadcastWs({ event: 'quota:updated', quota });
+  }
+}
+
 // Account switching & Refresh Token (RT) login IPC
 ipcMain.handle('accounts:get-state', async () => {
   return await getAccountManager().getState();
 });
 
 ipcMain.handle('accounts:import-current', async (_e, opts) => {
-  return await getAccountManager().importCurrentAccount(opts || {});
+  const res = await getAccountManager().importCurrentAccount(opts || {});
+  if (res?.state) broadcastAccountsStateToMobile(res.state);
+  return res;
 });
 
 ipcMain.handle('accounts:add-rt', async (_e, opts) => {
-  return await getAccountManager().addAccountsFromInput(opts || {});
+  const res = await getAccountManager().addAccountsFromInput(opts || {});
+  if (res?.state) broadcastAccountsStateToMobile(res.state);
+  return res;
 });
 
 ipcMain.handle('accounts:login-rt', async (_e, opts) => {
@@ -645,6 +660,7 @@ ipcMain.handle('accounts:login-rt', async (_e, opts) => {
   if (res && res.ok) {
     refreshCliMetadataAsync(storage.getSettings().customAgyPath).catch(() => {});
   }
+  if (res?.state) broadcastAccountsStateToMobile(res.state, res.quota || null);
   return res;
 });
 
@@ -658,19 +674,45 @@ ipcMain.handle('accounts:switch', async (_e, payload) => {
   if (res && res.ok) {
     refreshCliMetadataAsync(storage.getSettings().customAgyPath).catch(() => {});
   }
+  if (res?.state) broadcastAccountsStateToMobile(res.state, res.quota || null);
   return res;
 });
 
 ipcMain.handle('accounts:update', async (_e, { accountId, patch }) => {
-  return await getAccountManager().updateAccountMeta(accountId, patch || {});
+  const res = await getAccountManager().updateAccountMeta(accountId, patch || {});
+  if (res?.state) broadcastAccountsStateToMobile(res.state);
+  return res;
 });
 
 ipcMain.handle('accounts:delete', async (_e, accountId) => {
-  return await getAccountManager().deleteAccount(accountId);
+  const res = await getAccountManager().deleteAccount(accountId);
+  if (res?.state) broadcastAccountsStateToMobile(res.state);
+  return res;
 });
 
 ipcMain.handle('accounts:logout', async (_e, opts) => {
-  return await getAccountManager().logoutCurrent(opts || {});
+  const res = await getAccountManager().logoutCurrent(opts || {});
+  if (res?.state) broadcastAccountsStateToMobile(res.state);
+  return res;
+});
+
+ipcMain.handle('accounts:refresh-all-quotas', async (_e, opts) => {
+  const p = opts && typeof opts === 'object' ? opts : {};
+  const res = await getAccountManager().refreshAllQuotas({
+    force: Boolean(p.force),
+    onProgress: (prog) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('accounts:refresh-progress', prog);
+      }
+      if (mobileBridge && mobileBridge.running) {
+        mobileBridge.broadcastWs({ event: 'accounts:refresh-progress', ...prog });
+      }
+    }
+  });
+  if (res?.state) {
+    broadcastAccountsStateToMobile(res.state, res.activeQuota || null);
+  }
+  return res;
 });
 
 ipcMain.handle('accounts:copy-rt', (_e, accountId) => {
@@ -681,25 +723,31 @@ ipcMain.handle('accounts:copy-rt', (_e, accountId) => {
 });
 
 ipcMain.handle('accounts:export', async () => {
-  const payload = getAccountManager().exportBackupPayload();
+  const am = getAccountManager();
+  const payload = await am.buildExportData();
   if (!payload.accounts.length) {
-    return { ok: false, error: '当前没有可导出的已保存账号' };
+    return { ok: false, error: '当前没有可导出的账号（请先登录或添加账号）' };
   }
   const dateTag = new Date().toISOString().slice(0, 10);
   const res = await dialog.showSaveDialog(mainWindow, {
-    title: '导出账号 RT 备份 (请妥善保管)',
-    defaultPath: path.join(os.homedir(), 'Desktop', `antigravity-accounts-${dateTag}.json`),
-    filters: [{ name: 'JSON 备份文件', extensions: ['json'] }]
+    title: '导出账号信息备份（含明文 RT，请妥善保管）',
+    defaultPath: path.join(app.getPath('desktop'), `antigravity-accounts-${dateTag}.json`),
+    filters: [
+      { name: 'JSON 完整备份 (含账号信息与 RT)', extensions: ['json'] },
+      { name: '纯文本列表 (备注|邮箱----RT)', extensions: ['txt'] }
+    ]
   });
   if (res.canceled || !res.filePath) return { ok: false, canceled: true };
-  fs.writeFileSync(res.filePath, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
-  return { ok: true, filePath: res.filePath, count: payload.accounts.length };
+  const isTxt = res.filePath.toLowerCase().endsWith('.txt');
+  const content = isTxt ? am.formatExportAsText(payload) : JSON.stringify(payload, null, 2);
+  fs.writeFileSync(res.filePath, content, { encoding: 'utf8', mode: 0o600 });
+  return { ok: true, filePath: res.filePath, count: payload.accounts.length, format: isTxt ? 'txt' : 'json' };
 });
 
 ipcMain.handle('accounts:import-file', async () => {
   const res = await dialog.showOpenDialog(mainWindow, {
     title: '选择账号 RT 备份或文本文件',
-    defaultPath: path.join(os.homedir(), 'Desktop'),
+    defaultPath: app.getPath('desktop'),
     properties: ['openFile'],
     filters: [
       { name: '账号文件 (*.json, *.txt)', extensions: ['json', 'txt'] },
@@ -714,7 +762,9 @@ ipcMain.handle('accounts:import-file', async () => {
   } catch (err) {
     return { ok: false, error: `读取文件失败：${err.message}` };
   }
-  return await getAccountManager().addAccountsFromInput({ input: content });
+  const impRes = await getAccountManager().addAccountsFromInput({ input: content });
+  if (impRes?.state) broadcastAccountsStateToMobile(impRes.state);
+  return impRes;
 });
 
 ipcMain.handle('accounts:launch-oauth', async (_e, opts) => {
@@ -725,6 +775,7 @@ ipcMain.handle('accounts:launch-oauth', async (_e, opts) => {
     autoBackupNew: true
   });
   if (!logoutRes.ok) return logoutRes;
+  if (logoutRes.state) broadcastAccountsStateToMobile(logoutRes.state);
   openTerminalForAgyLogin(storage.getSettings().customAgyPath);
   return {
     ok: true,
@@ -1234,8 +1285,10 @@ ipcMain.handle('shell:open-external', async (_e, url) => {
 });
 
 ipcMain.handle('shell:show-in-folder', (_e, filePath) => {
-  if (filePath && fs.existsSync(filePath)) {
-    shell.showItemInFolder(filePath);
+  if (typeof filePath !== 'string' || !filePath.trim()) return false;
+  const resolved = path.resolve(filePath.trim());
+  if (fs.existsSync(resolved)) {
+    shell.showItemInFolder(resolved);
     return true;
   }
   return false;
@@ -1247,6 +1300,72 @@ ipcMain.handle('shell:open-file', async (_e, filePath) => {
     return true;
   }
   return false;
+});
+
+function getDesktopShortcutPath() {
+  const desktopDir = app.getPath('desktop');
+  if (process.platform === 'win32') {
+    return path.join(desktopDir, 'Antigravity Desktop.lnk');
+  }
+  if (process.platform === 'linux') {
+    return path.join(desktopDir, 'Antigravity Desktop.desktop');
+  }
+  return path.join(desktopDir, 'Antigravity Desktop.command');
+}
+
+ipcMain.handle('app:get-desktop-shortcut-status', () => {
+  try {
+    const shortcutPath = getDesktopShortcutPath();
+    return { ok: true, exists: fs.existsSync(shortcutPath), shortcutPath };
+  } catch (err) {
+    return { ok: false, exists: false, error: err.message };
+  }
+});
+
+ipcMain.handle('app:create-desktop-shortcut', () => {
+  try {
+    const shortcutPath = getDesktopShortcutPath();
+    if (process.platform === 'win32') {
+      const vbsPath = path.join(__dirname, '启动 Antigravity Desktop.vbs');
+      const icoPath = path.join(__dirname, 'assets', 'icon.ico');
+      const wscriptPath = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wscript.exe');
+      const useVbs = fs.existsSync(vbsPath) && fs.existsSync(wscriptPath);
+      const opts = {
+        target: useVbs ? wscriptPath : process.execPath,
+        args: useVbs ? `"${vbsPath}"` : `"${__dirname}"`,
+        cwd: __dirname,
+        description: 'Antigravity Desktop - AI CLI 工作台',
+        icon: fs.existsSync(icoPath) ? icoPath : process.execPath,
+        iconIndex: 0
+      };
+      const ok = shell.writeShortcutLink(shortcutPath, 'replace', opts);
+      if (!ok) {
+        return { ok: false, error: '系统拒绝写入桌面快捷方式，请检查桌面目录权限' };
+      }
+      return { ok: true, shortcutPath, exists: true };
+    }
+    if (process.platform === 'linux') {
+      const iconPng = path.join(__dirname, 'assets', 'icon.png');
+      const desktopEntry = [
+        '[Desktop Entry]',
+        'Type=Application',
+        'Name=Antigravity Desktop',
+        `Exec="${process.execPath}" "${__dirname}"`,
+        `Path=${__dirname}`,
+        fs.existsSync(iconPng) ? `Icon=${iconPng}` : '',
+        'Terminal=false'
+      ]
+        .filter(Boolean)
+        .join('\n');
+      fs.writeFileSync(shortcutPath, `${desktopEntry}\n`, { encoding: 'utf8', mode: 0o755 });
+      return { ok: true, shortcutPath, exists: true };
+    }
+    const cmd = `#!/bin/sh\ncd "${__dirname}" && "${process.execPath}" "${__dirname}" &\n`;
+    fs.writeFileSync(shortcutPath, cmd, { encoding: 'utf8', mode: 0o755 });
+    return { ok: true, shortcutPath, exists: true };
+  } catch (err) {
+    return { ok: false, error: `创建桌面快捷方式失败：${err.message}` };
+  }
 });
 
 ipcMain.handle('app:notify', (_e, { title, body }) => {
@@ -1331,6 +1450,7 @@ app.whenReady().then(() => {
     storage,
     runner,
     sideChatManager,
+    getAccountManager,
     buildConversationList,
     getConversationFull,
     getExtraPreviewRoots: () => getDesktopAllowedPreviewRoots(activeDesktopConvId),
