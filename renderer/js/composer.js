@@ -1,7 +1,111 @@
 (function () {
   const AG = (window.AG = window.AG || {});
 
+  const DRAFTS_STORAGE_KEY = 'ag_desktop_drafts_v1';
+  const MAX_PERSISTED_DRAFTS = 40;
   let mentionDebounceTimer = null;
+  let draftPersistTimer = null;
+
+  function sanitizeDraftAttachments(list) {
+    if (!Array.isArray(list) || list.length === 0) return [];
+    const out = [];
+    for (const a of list.slice(0, 20)) {
+      if (!a || typeof a.path !== 'string' || !a.path) continue;
+      out.push({
+        path: a.path,
+        name: a.name || a.path.split(/[\\/]/).pop() || a.path,
+        isImage: Boolean(a.isImage),
+        size: Number(a.size) || 0
+      });
+    }
+    return out;
+  }
+
+  function hydrateDraftAttachments(list) {
+    if (!Array.isArray(list) || list.length === 0) return [];
+    return list
+      .filter((a) => a && typeof a.path === 'string' && a.path)
+      .map((a) => ({
+        path: a.path,
+        name: a.name || a.path.split(/[\\/]/).pop() || a.path,
+        isImage: Boolean(a.isImage),
+        size: Number(a.size) || 0,
+        previewUrl: a.isImage ? AG.toLocalFileUrl(a.path) : null
+      }));
+  }
+
+  function loadPersistedDrafts() {
+    try {
+      const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+      if (!raw) return;
+      const obj = JSON.parse(raw);
+      if (!obj || typeof obj !== 'object') return;
+      for (const [id, d] of Object.entries(obj)) {
+        if (!id || !d || typeof d !== 'object') continue;
+        const text = typeof d.text === 'string' ? d.text : '';
+        const attachments = hydrateDraftAttachments(d.attachments);
+        if (!text && attachments.length === 0) continue;
+        AG.state.drafts.set(id, {
+          text,
+          attachments,
+          updatedAt: Number(d.updatedAt) || Date.now()
+        });
+      }
+    } catch {}
+  }
+
+  AG.persistDraftsNow = function persistDraftsNow() {
+    if (draftPersistTimer) {
+      clearTimeout(draftPersistTimer);
+      draftPersistTimer = null;
+    }
+    try {
+      const entries = Array.from(AG.state.drafts.entries())
+        .filter(([, d]) => d && (d.text || (Array.isArray(d.attachments) && d.attachments.length > 0)))
+        .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
+        .slice(0, MAX_PERSISTED_DRAFTS);
+      const out = {};
+      for (const [id, d] of entries) {
+        out[id] = {
+          text: String(d.text || '').slice(0, 32000),
+          attachments: sanitizeDraftAttachments(d.attachments),
+          updatedAt: d.updatedAt || Date.now()
+        };
+      }
+      if (Object.keys(out).length === 0) {
+        localStorage.removeItem(DRAFTS_STORAGE_KEY);
+      } else {
+        localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(out));
+      }
+    } catch {}
+  };
+
+  AG.schedulePersistDrafts = function schedulePersistDrafts() {
+    if (draftPersistTimer) clearTimeout(draftPersistTimer);
+    draftPersistTimer = setTimeout(() => {
+      draftPersistTimer = null;
+      AG.persistDraftsNow();
+    }, 250);
+  };
+
+  function getDraftKeyForConv(conv) {
+    if (!conv || !conv.id) return '';
+    // Unsaved blank new chats share a stable key so an unsent draft survives restart
+    const isBlankNew = (!Array.isArray(conv.messages) || conv.messages.length === 0) && !conv.conversationId && !AG.state.conversations.some((c) => c.id === conv.id);
+    return isBlankNew ? '__new_chat__' : conv.id;
+  }
+
+  AG.deleteDraft = function deleteDraft(convId) {
+    if (!convId) return;
+    const deletedDirect = AG.state.drafts.delete(convId);
+    let deletedBlank = false;
+    if (AG.state.activeConv?.id === convId && getDraftKeyForConv(AG.state.activeConv) === '__new_chat__') {
+      deletedBlank = AG.state.drafts.delete('__new_chat__');
+    }
+    if (deletedDirect || deletedBlank) {
+      AG.schedulePersistDrafts();
+    }
+  };
 
   AG.autoResizeTextarea = function autoResizeTextarea() {
     const el = AG.els.promptInput;
@@ -10,19 +114,24 @@
   };
 
   AG.saveCurrentDraft = function saveCurrentDraft() {
-    const convId = AG.state.activeConv?.id;
-    if (!convId) return;
+    const conv = AG.state.activeConv;
+    const key = getDraftKeyForConv(conv);
+    if (!key) return;
     const text = AG.els.promptInput.value;
     const attachments = AG.state.attachedFiles.slice();
     if (!text && attachments.length === 0) {
-      AG.state.drafts.delete(convId);
+      if (AG.state.drafts.delete(key)) {
+        AG.schedulePersistDrafts();
+      }
     } else {
-      AG.state.drafts.set(convId, { text, attachments });
+      AG.state.drafts.set(key, { text, attachments, updatedAt: Date.now() });
+      AG.schedulePersistDrafts();
     }
   };
 
   AG.restoreDraft = function restoreDraft(convId) {
-    const draft = convId ? AG.state.drafts.get(convId) : null;
+    const key = AG.state.activeConv?.id === convId ? getDraftKeyForConv(AG.state.activeConv) : convId;
+    const draft = key ? AG.state.drafts.get(key) || (convId && convId !== key ? AG.state.drafts.get(convId) : null) : null;
     AG.els.promptInput.value = draft ? draft.text : '';
     AG.state.attachedFiles = draft ? draft.attachments.slice() : [];
     AG.state.promptHistoryIdx = -1;
@@ -32,6 +141,8 @@
     AG.hideSlashMenu();
     AG.hideMentionMenu();
   };
+
+  loadPersistedDrafts();
 
   // Two-Level Main Model + Thinking Effort Picker Popover
   const EFFORT_META = {
@@ -494,6 +605,7 @@
     if (added > 0) {
       AG.renderAttachments();
       AG.updateContextMeter();
+      AG.saveCurrentDraft();
     }
   };
 
@@ -523,6 +635,7 @@
           });
           AG.renderAttachments();
           AG.updateContextMeter();
+          AG.saveCurrentDraft();
           AG.showToast(`已粘贴截图：${saved.name}`);
         }
       }

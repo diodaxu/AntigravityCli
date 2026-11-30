@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; connect-src 'self' http: https: ws: wss:; font-src 'self' data:;" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; connect-src 'self' http: https: ws: wss:; font-src 'self' data:;" />
   <meta name="theme-color" content="#0b0e14" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -161,6 +161,9 @@
             <circle class="ctx-fg" id="m-ctx-ring" cx="10" cy="10" r="7" fill="none" stroke-width="2.4" stroke-dasharray="43.98" stroke-dashoffset="43.98" stroke-linecap="round" transform="rotate(-90 10 10)"/>
           </svg>
           <span id="m-ctx-pct">0%</span>
+        </button>
+        <button class="m-icon-btn" id="btn-m-outline" type="button" title="提问目录" aria-label="提问目录">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
         </button>
         <button class="m-icon-btn m-sidechat-entry-btn" id="btn-m-sidechat" type="button" title="侧边聊天（旁路提问）" aria-label="侧边聊天" aria-expanded="false" aria-controls="m-sidechat-drawer">
           <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 10h8"/><path d="M8 13h5"/></svg>
@@ -485,6 +488,25 @@
     <div class="m-lightbox-stage" id="m-lb-stage">
       <img id="m-lb-img" src="" alt="Preview" />
     </div>
+  </div>
+
+  <!-- Conversation Prompt Outline Modal -->
+  <div class="m-modal" id="m-outline-modal" role="dialog" aria-modal="true" aria-label="提问目录" style="display:none">
+    <div class="m-modal-head">
+      <div class="m-modal-title-wrap">
+        <div class="m-modal-title">提问目录</div>
+        <div class="m-modal-sub" id="m-outline-sub">点击任意一轮提问快速跳转</div>
+      </div>
+      <button class="m-icon-btn" id="btn-m-close-outline" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="m-model-search-wrap" id="m-outline-search-wrap">
+      <input type="search" class="d-search" id="m-outline-search" placeholder="筛选提问关键词或 #轮次…" aria-label="筛选提问" autocomplete="off" />
+    </div>
+    <div class="m-outline-quick-bar" id="m-outline-quick-bar" style="display:none">
+      <button class="c-btn-sec m-outline-edge-btn" id="btn-m-outline-top" type="button">↑ 第一轮</button>
+      <button class="c-btn-sec m-outline-edge-btn" id="btn-m-outline-bottom" type="button">↓ 最新一轮</button>
+    </div>
+    <div class="m-modal-body" id="m-outline-list"></div>
   </div>
 
   <!-- Synced Prompt Templates Modal -->

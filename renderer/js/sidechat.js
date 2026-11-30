@@ -193,6 +193,9 @@
 
     if (gen !== sideRenderGen) return;
     feed.innerHTML = htmlParts.join('');
+    if (feed.querySelector('.mermaid-block')) {
+      AG.renderMermaidInContainer?.(feed);
+    }
     if (wasNearBottom) {
       feed.scrollTop = feed.scrollHeight;
     }
@@ -562,6 +565,22 @@
             setTimeout(() => (span.textContent = '复制'), 1500);
           }
         } catch {}
+        return;
+      }
+
+      const lbEl = e.target.closest('[data-lightbox-src]');
+      if (lbEl) {
+        e.stopPropagation();
+        AG.openLightbox?.(lbEl.dataset.lightboxSrc, lbEl.dataset.lightboxPath || '', lbEl.dataset.lightboxName || '图片预览');
+        return;
+      }
+
+      const revBtn = e.target.closest('[data-reveal-path]');
+      if (revBtn) {
+        e.stopPropagation();
+        AG.api.showInFolder(revBtn.dataset.revealPath).then((ok) => {
+          if (!ok) AG.showToast('文件不存在或已被移动', 'error');
+        });
         return;
       }
 

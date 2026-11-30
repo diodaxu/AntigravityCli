@@ -24,6 +24,8 @@ const {
   searchWorkspaceFiles,
   listWorkspaceDirectory,
   searchConversationsFullText,
+  searchConversationsFullTextAsync,
+  invalidateSearchIndex,
   scanCliConversations,
   loadCliTranscript,
   getBrainDir,
@@ -40,6 +42,7 @@ const { AccountManager } = require('./account-manager');
 let mainWindow = null;
 let tray = null;
 let isQuitting = false;
+let quitConfirmed = false;
 let trayHintShown = false;
 const runner = new AgyRunner();
 const storage = new StorageManager();
@@ -121,6 +124,32 @@ renderer.table = function (token) {
 
 renderer.code = function ({ text, lang }) {
   const rawCode = String(text || '');
+  const normLang = String(lang || '').trim().toLowerCase();
+  const lineCount = rawCode.split(/\r?\n/).length;
+  const encoded = Buffer.from(rawCode, 'utf8').toString('base64');
+
+  if (normLang === 'mermaid' && rawCode.trim()) {
+    return `<div class="code-block mermaid-block" data-mermaid-b64="${encoded}" data-mermaid-state="pending">
+      <div class="code-header mermaid-header">
+        <div class="code-header-left">
+          <span class="code-lang mermaid-lang">Mermaid 图表</span>
+          <span class="code-lines">${lineCount} 行</span>
+          <span class="mermaid-status"></span>
+        </div>
+        <div class="code-header-actions">
+          <button type="button" class="code-action-btn mermaid-toggle-btn" data-mermaid-toggle="1" title="切换图表 / 源码视图">源码</button>
+          <button type="button" class="code-action-btn mermaid-zoom-btn" data-mermaid-zoom="1" title="全屏放大查看（支持滚轮缩放与拖拽）">放大</button>
+          <button type="button" class="code-action-btn copy-code-btn" data-code-b64="${encoded}" title="复制 Mermaid 源码">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <span>复制</span>
+          </button>
+        </div>
+      </div>
+      <div class="mermaid-canvas" style="display:none"></div>
+      <pre class="mermaid-source"><code class="hljs language-mermaid">${escapeHtml(rawCode)}</code></pre>
+    </div>`;
+  }
+
   const language = lang && hljs.getLanguage(lang) ? lang : null;
   let highlighted;
   try {
@@ -134,15 +163,21 @@ renderer.code = function ({ text, lang }) {
     highlighted = escapeHtml(rawCode);
   }
   const displayLang = escapeHtml(lang || 'text');
-  const lineCount = rawCode.split(/\r?\n/).length;
-  const encoded = Buffer.from(rawCode, 'utf8').toString('base64');
-  return `<div class="code-block">
+  const isLongCode = lineCount > 35;
+  const collapseHeadBtn = isLongCode
+    ? `<button type="button" class="code-action-btn collapse-code-btn" data-toggle-code-collapse="1" title="展开或收起长代码块">展开</button>`
+    : '';
+  const collapseFootBar = isLongCode
+    ? `<div class="code-collapse-bar" data-toggle-code-collapse="1"><button type="button" class="code-expand-pill">展开全部 ${lineCount} 行 ↓</button></div>`
+    : '';
+  return `<div class="code-block${isLongCode ? ' is-collapsible is-collapsed' : ''}" data-line-count="${lineCount}">
     <div class="code-header">
       <div class="code-header-left">
         <span class="code-lang">${displayLang}</span>
         <span class="code-lines">${lineCount} 行</span>
       </div>
       <div class="code-header-actions">
+        ${collapseHeadBtn}
         <button class="code-action-btn wrap-code-btn" title="切换自动换行">换行</button>
         <button class="code-action-btn copy-code-btn" data-code-b64="${encoded}" title="复制代码">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -151,6 +186,7 @@ renderer.code = function ({ text, lang }) {
       </div>
     </div>
     <pre><code class="hljs ${language ? `language-${escapeHtml(language)}` : ''}">${highlighted}</code></pre>
+    ${collapseFootBar}
   </div>`;
 };
 
@@ -161,6 +197,50 @@ renderer.link = function ({ href, title, tokens }) {
   const effectiveTitle = title || (/^file:\/\//i.test(cleanHref) ? '点击在文件夹中定位 · Alt+点击应用内快速预览' : '');
   const titleAttr = effectiveTitle ? ` title="${escapeHtml(effectiveTitle)}"` : '';
   return `<a href="${safeHref}"${titleAttr} class="md-link" target="_blank" rel="noopener noreferrer">${text}</a>`;
+};
+
+function toSafeImageFileUrl(absPath) {
+  const norm = String(absPath || '').replace(/\\/g, '/').trim();
+  if (!norm) return '';
+  const encoded = norm
+    .split('/')
+    .map((seg, idx) => (idx === 0 && /^[a-zA-Z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+    .join('/');
+  return encoded.startsWith('/') ? `file://${encoded}` : `file:///${encoded}`;
+}
+
+renderer.image = function ({ href, title, text }) {
+  const raw = String(href || '').trim();
+  if (!raw) return '';
+  let src = '';
+  let localPath = '';
+  if (/^[a-zA-Z]:[\\/]/.test(raw)) {
+    localPath = raw;
+    src = toSafeImageFileUrl(raw);
+  } else if (/^file:\/\//i.test(raw)) {
+    src = raw;
+    localPath = normalizeFileUrlToPath(raw);
+  } else if (raw.startsWith('/')) {
+    localPath = raw;
+    src = toSafeImageFileUrl(raw);
+  } else if (/^(https?:\/\/|data:image\/|blob:)/i.test(raw)) {
+    src = raw;
+  } else {
+    return escapeHtml(text || raw);
+  }
+  const caption = String(title || text || (localPath ? path.basename(localPath) : '图片')).trim();
+  const safeSrc = escapeHtml(src);
+  const safeLocal = escapeHtml(localPath);
+  const safeCap = escapeHtml(caption);
+  return `<figure class="md-image-card">
+    <div class="md-image-wrap" data-lightbox-src="${safeSrc}" data-lightbox-path="${safeLocal}" data-lightbox-name="${safeCap}" title="点击放大预览（支持滚轮缩放与拖拽）">
+      <img src="${safeSrc}" alt="${safeCap}" loading="lazy" />
+    </div>
+    <figcaption class="md-image-cap">
+      <span class="md-image-cap-text" title="${safeLocal || safeCap}">${safeCap}</span>
+      ${localPath ? `<button type="button" class="md-image-loc-btn" data-reveal-path="${safeLocal}" title="在资源管理器中定位">定位</button>` : ''}
+    </figcaption>
+  </figure>`;
 };
 
 marked.setOptions({
@@ -301,6 +381,44 @@ function getAccountManager() {
   return accountManager;
 }
 
+function getRunningTasksCount() {
+  let count = runner?.activeProcesses?.size || 0;
+  if (sideChatManager?.runner && sideChatManager.runner !== runner) {
+    count += sideChatManager.runner.activeProcesses?.size || 0;
+  }
+  return count;
+}
+
+function confirmQuitWithActiveRuns() {
+  if (quitConfirmed || allowMultiInstance || process.env.AG_FORCE_QUIT === '1') return true;
+  const activeCount = getRunningTasksCount();
+  if (activeCount <= 0) return true;
+  try {
+    const parentWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    if (parentWin && !parentWin.isVisible()) {
+      parentWin.show();
+      parentWin.focus();
+    }
+    const choice = dialog.showMessageBoxSync(parentWin, {
+      type: 'warning',
+      title: '有任务正在运行',
+      message: `当前有 ${activeCount} 个对话任务正在运行`,
+      detail: '现在退出将立即中止正在生成的回复。确定要彻底退出 Antigravity 吗？',
+      buttons: ['继续运行（取消退出）', '中止任务并退出'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true
+    });
+    if (choice === 1) {
+      quitConfirmed = true;
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 function showAndFocusMainWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) {
     createWindow(false);
@@ -343,6 +461,7 @@ function refreshTrayMenu() {
     {
       label: '彻底退出 Antigravity',
       click: () => {
+        if (!confirmQuitWithActiveRuns()) return;
         isQuitting = true;
         app.quit();
       }
@@ -421,6 +540,11 @@ function createWindow(startHidden = false) {
           }).show();
         } catch {}
       }
+      return;
+    }
+    if (!confirmQuitWithActiveRuns()) {
+      e.preventDefault();
+      isQuitting = false;
       return;
     }
   });
@@ -1026,8 +1150,12 @@ function setConvFullCache(id, entry) {
 function invalidateConvFullCache(id) {
   if (!id) return;
   convFullCache.delete(id);
+  invalidateSearchIndex(id);
   for (const [k, v] of convFullCache.entries()) {
-    if (v?.conv?.conversationId === id) convFullCache.delete(k);
+    if (v?.conv?.conversationId === id) {
+      convFullCache.delete(k);
+      invalidateSearchIndex(k);
+    }
   }
 }
 
@@ -1199,10 +1327,23 @@ ipcMain.handle('conversations:list', () => {
   return buildConversationList();
 });
 
-ipcMain.handle('conversations:search', (_e, query) => {
+async function getConversationForSearchAsync(id) {
+  const cached = convFullCache.get(id);
+  if (cached?.conv) return cached.conv;
+  const saved = typeof storage.loadConversationFileAsync === 'function'
+    ? await storage.loadConversationFileAsync(id)
+    : storage.loadConversationFile(id);
+  if (saved && Array.isArray(saved.messages) && saved.messages.length > 0) {
+    return saved;
+  }
+  return getConversationFull(id);
+}
+
+ipcMain.handle('conversations:search', async (_e, query) => {
   const q = String(query || '').trim();
   if (!q) return [];
-  return searchConversationsFullText(buildConversationList(), getConversationFull, q, 30);
+  const getStatFn = (id) => (typeof storage.getConversationFileStat === 'function' ? storage.getConversationFileStat(id) : null);
+  return searchConversationsFullTextAsync(buildConversationList(), getConversationForSearchAsync, q, 30, getStatFn);
 });
 
 ipcMain.handle('conversations:get', (_e, id) => {
@@ -1223,6 +1364,45 @@ ipcMain.handle('conversations:save', (_e, conv) => {
   if (conv?.id) invalidateConvFullCache(conv.id);
   // Return lightweight metadata only — never structured-clone a multi-MB messages array back over IPC!
   return (conv?.id && storage.getConversationMeta(conv.id)) || { id: conv?.id || '' };
+});
+
+ipcMain.handle('conversations:upsert-tail', (_e, payload) => {
+  const id = payload?.id;
+  const tailMessages = Array.isArray(payload?.tailMessages) ? payload.tailMessages : null;
+  const baseCount = Number(payload?.expectedBaseCount);
+  if (!id || !tailMessages || !Number.isInteger(baseCount) || baseCount < 0) {
+    return { ok: false, fallbackFull: true };
+  }
+  if (mobileBridge) {
+    const live = mobileBridge._findLiveRun(id);
+    if (live && live.origin === 'mobile' && Array.isArray(live.conv?.messages)) {
+      if (baseCount + tailMessages.length < live.conv.messages.length) {
+        return { ok: true, meta: storage.getConversationMeta(id) || { id }, skipped: true };
+      }
+    }
+  }
+  const existing = convFullCache.get(id)?.conv || storage.loadConversationFile(id);
+  if (!existing || !Array.isArray(existing.messages) || existing.messages.length < baseCount) {
+    return { ok: false, fallbackFull: true };
+  }
+  if (baseCount > 0) {
+    const baseLast = existing.messages[baseCount - 1];
+    if (!baseLast || !payload.baseLastMsgId || baseLast.id !== payload.baseLastMsgId) {
+      return { ok: false, fallbackFull: true };
+    }
+  }
+  const nextMessages = existing.messages.slice(0, baseCount).concat(tailMessages);
+  const metaPatch = payload.meta && typeof payload.meta === 'object' ? payload.meta : {};
+  const merged = {
+    ...existing,
+    ...metaPatch,
+    id,
+    messages: nextMessages,
+    updatedAt: payload.updatedAt || Date.now()
+  };
+  storage.saveConversation(merged, { preSanitizedPrefixCount: baseCount });
+  invalidateConvFullCache(id);
+  return { ok: true, meta: storage.getConversationMeta(id) || { id } };
 });
 
 ipcMain.handle('conversations:update-meta', (_e, { id, patch }) => {
@@ -1504,6 +1684,27 @@ ipcMain.handle('app:get-desktop-shortcut-status', () => {
   }
 });
 
+ipcMain.handle('storage:get-stats', async (_e, opts) => {
+  try {
+    return await storage.getStorageStats({
+      brainDir: getBrainDir(),
+      extraReferencedNames: Array.isArray(opts?.extraReferencedNames) ? opts.extraReferencedNames : []
+    });
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+});
+
+ipcMain.handle('storage:cleanup-orphans', async (_e, opts) => {
+  try {
+    return await storage.cleanupOrphanManagedAttachments({
+      extraReferencedNames: Array.isArray(opts?.extraReferencedNames) ? opts.extraReferencedNames : []
+    });
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+});
+
 ipcMain.handle('app:create-desktop-shortcut', () => {
   try {
     const shortcutPath = getDesktopShortcutPath();
@@ -1550,7 +1751,7 @@ ipcMain.handle('app:create-desktop-shortcut', () => {
   }
 });
 
-ipcMain.handle('app:notify', (_e, { title, body }) => {
+ipcMain.handle('app:notify', (_e, { title, body, convId }) => {
   const settings = storage.getSettings();
   if (!settings.notifyOnBackgroundDone) return false;
   if (mainWindow && mainWindow.isFocused()) return false;
@@ -1560,9 +1761,9 @@ ipcMain.handle('app:notify', (_e, { title, body }) => {
     body: body || '任务已完成'
   });
   n.on('click', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
+    showAndFocusMainWindow();
+    if (convId && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('notify:click', { convId });
     }
   });
   n.show();
@@ -1597,6 +1798,11 @@ function renderMarkdownCached(text) {
 
 ipcMain.handle('markdown:render', (_e, text) => {
   return renderMarkdownCached(text);
+});
+
+ipcMain.handle('markdown:render-batch', (_e, texts) => {
+  if (!Array.isArray(texts)) return [];
+  return texts.map((t) => renderMarkdownCached(t));
 });
 
 function getMainConversationForSideChat(id) {
@@ -1665,13 +1871,7 @@ app.whenReady().then(() => {
     buildConversationList,
     getConversationFull,
     getExtraPreviewRoots: () => getDesktopAllowedPreviewRoots(activeDesktopConvId),
-    renderMarkdown: (t) => {
-      try {
-        return marked.parse(t || '');
-      } catch {
-        return `<p>${escapeHtml(t || '')}</p>`;
-      }
-    },
+    renderMarkdown: renderMarkdownCached,
     highlightCodeLines,
     onDesktopSync: (evt) => {
       if (evt?.type === 'bridge:status') refreshTrayMenu();
@@ -1706,13 +1906,19 @@ app.whenReady().then(() => {
   });
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', (e) => {
+  if (!quitConfirmed && !confirmQuitWithActiveRuns()) {
+    e.preventDefault();
+    isQuitting = false;
+    return;
+  }
   isQuitting = true;
   if (tray) {
     try { tray.destroy(); } catch {}
     tray = null;
   }
   mobileBridge?.stop().catch(() => {});
+  storage.flushPendingWritesSync?.();
   storage.saveStateNow();
 });
 
@@ -1720,6 +1926,7 @@ app.on('window-all-closed', () => {
   if (!isQuitting && tray && !allowMultiInstance) return;
   runner.stopAll();
   mobileBridge?.stop().catch(() => {});
+  storage.flushPendingWritesSync?.();
   storage.saveStateNow();
   if (process.platform !== 'darwin') app.quit();
 });

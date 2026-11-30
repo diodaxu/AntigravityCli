@@ -868,7 +868,99 @@ function buildSearchSnippet(text, qLower, radius = 44) {
   return `${start > 0 ? '…' : ''}${flat.slice(start, end)}${end < flat.length ? '…' : ''}`;
 }
 
-function searchConversationsFullText(convList, getConvFullFn, query, limit = 30) {
+const searchTextIndexCache = new Map();
+const MAX_SEARCH_INDEX_ENTRIES = 160;
+
+function invalidateSearchIndex(id) {
+  if (!id) {
+    searchTextIndexCache.clear();
+    return;
+  }
+  searchTextIndexCache.delete(id);
+}
+
+function getSearchIndexSig(meta, getStatFn = null) {
+  const base = `${meta?.updatedAt || 0}:${meta?.messageCount || 0}`;
+  if (typeof getStatFn === 'function') {
+    try {
+      const st = getStatFn(meta.id, meta);
+      if (st) return `${base}|${st.mtimeMs || 0}:${st.size || 0}`;
+    } catch {}
+  }
+  return base;
+}
+
+function buildSearchIndexEntry(full, sig) {
+  const msgs = Array.isArray(full?.messages) ? full.messages : [];
+  const entries = [];
+  for (let i = 0; i < msgs.length; i++) {
+    const txt = extractMessageSearchText(msgs[i]);
+    if (!txt) continue;
+    entries.push({
+      msgIdx: i,
+      role: msgs[i].role || 'assistant',
+      text: txt,
+      lower: txt.toLowerCase()
+    });
+  }
+  return { sig, entries };
+}
+
+function setSearchIndexCache(id, entry) {
+  if (searchTextIndexCache.has(id)) searchTextIndexCache.delete(id);
+  searchTextIndexCache.set(id, entry);
+  while (searchTextIndexCache.size > MAX_SEARCH_INDEX_ENTRIES) {
+    const oldest = searchTextIndexCache.keys().next().value;
+    searchTextIndexCache.delete(oldest);
+  }
+}
+
+function matchConversationFromIndex(meta, indexEntry, qLower) {
+  const title = String(meta.title || '新对话');
+  const titleMatch = title.toLowerCase().includes(qLower);
+  let msgMatch = null;
+  let matchCount = titleMatch ? 1 : 0;
+
+  const entries = Array.isArray(indexEntry?.entries) ? indexEntry.entries : [];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const item = entries[i];
+    if (item.lower.includes(qLower)) {
+      matchCount++;
+      if (!msgMatch) {
+        msgMatch = {
+          msgIdx: item.msgIdx,
+          msgRole: item.role,
+          snippet: buildSearchSnippet(item.text, qLower)
+        };
+      }
+    }
+  }
+
+  if (!titleMatch && !msgMatch) return null;
+  return {
+    convId: meta.id,
+    title,
+    cwd: meta.cwd || '',
+    pinned: Boolean(meta.pinned),
+    updatedAt: meta.updatedAt || 0,
+    matchIn: titleMatch && msgMatch ? 'both' : titleMatch ? 'title' : 'content',
+    matchCount,
+    msgIdx: msgMatch ? msgMatch.msgIdx : -1,
+    msgRole: msgMatch ? msgMatch.msgRole : '',
+    snippet: msgMatch ? msgMatch.snippet : ''
+  };
+}
+
+function sortAndSliceSearchHits(hits, limit) {
+  hits.sort((a, b) => {
+    const score = (x) => (x.matchIn === 'both' ? 3 : x.matchIn === 'title' ? 2 : 1);
+    if (score(b) !== score(a)) return score(b) - score(a);
+    return (b.updatedAt || 0) - (a.updatedAt || 0);
+  });
+  return hits.slice(0, limit);
+}
+
+function searchConversationsFullText(convList, getConvFullFn, query, limit = 30, getStatFn = null) {
   const q = String(query || '').trim();
   if (!q) return [];
   const qLower = q.toLowerCase();
@@ -877,53 +969,61 @@ function searchConversationsFullText(convList, getConvFullFn, query, limit = 30)
 
   for (const meta of list) {
     if (!meta || !meta.id) continue;
-    const title = String(meta.title || '新对话');
-    const titleMatch = title.toLowerCase().includes(qLower);
-    let msgMatch = null;
-    let matchCount = titleMatch ? 1 : 0;
-
-    try {
-      const full = getConvFullFn(meta.id);
-      const msgs = Array.isArray(full?.messages) ? full.messages : [];
-      for (let i = msgs.length - 1; i >= 0; i--) {
-        const txt = extractMessageSearchText(msgs[i]);
-        if (!txt) continue;
-        if (txt.toLowerCase().includes(qLower)) {
-          matchCount++;
-          if (!msgMatch) {
-            msgMatch = {
-              msgIdx: i,
-              msgRole: msgs[i].role || 'assistant',
-              snippet: buildSearchSnippet(txt, qLower)
-            };
-          }
-        }
+    const sig = getSearchIndexSig(meta, getStatFn);
+    let idxEntry = searchTextIndexCache.get(meta.id);
+    if (!idxEntry || idxEntry.sig !== sig) {
+      try {
+        const full = getConvFullFn(meta.id);
+        idxEntry = buildSearchIndexEntry(full, sig);
+        setSearchIndexCache(meta.id, idxEntry);
+      } catch {
+        idxEntry = { sig, entries: [] };
       }
-    } catch {}
-
-    if (titleMatch || msgMatch) {
-      hits.push({
-        convId: meta.id,
-        title,
-        cwd: meta.cwd || '',
-        pinned: Boolean(meta.pinned),
-        updatedAt: meta.updatedAt || 0,
-        matchIn: titleMatch && msgMatch ? 'both' : titleMatch ? 'title' : 'content',
-        matchCount,
-        msgIdx: msgMatch ? msgMatch.msgIdx : -1,
-        msgRole: msgMatch ? msgMatch.msgRole : '',
-        snippet: msgMatch ? msgMatch.snippet : ''
-      });
+    } else {
+      setSearchIndexCache(meta.id, idxEntry);
     }
+
+    const hit = matchConversationFromIndex(meta, idxEntry, qLower);
+    if (hit) hits.push(hit);
   }
 
-  hits.sort((a, b) => {
-    const score = (x) => (x.matchIn === 'both' ? 3 : x.matchIn === 'title' ? 2 : 1);
-    if (score(b) !== score(a)) return score(b) - score(a);
-    return (b.updatedAt || 0) - (a.updatedAt || 0);
-  });
+  return sortAndSliceSearchHits(hits, limit);
+}
 
-  return hits.slice(0, limit);
+async function searchConversationsFullTextAsync(convList, getConvFullAsyncFn, query, limit = 30, getStatFn = null) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const qLower = q.toLowerCase();
+  const list = Array.isArray(convList) ? convList.slice(0, 120) : [];
+  const hits = [];
+  let coldLoads = 0;
+
+  for (const meta of list) {
+    if (!meta || !meta.id) continue;
+    const sig = getSearchIndexSig(meta, getStatFn);
+    let idxEntry = searchTextIndexCache.get(meta.id);
+    if (!idxEntry || idxEntry.sig !== sig) {
+      // Yield to event loop between cold disk reads so Electron main process & mobile bridge stay responsive
+      if (coldLoads > 0) {
+        await new Promise((r) => setImmediate(r));
+      }
+      coldLoads++;
+      try {
+        const full = await getConvFullAsyncFn(meta.id);
+        idxEntry = buildSearchIndexEntry(full, sig);
+        setSearchIndexCache(meta.id, idxEntry);
+      } catch {
+        idxEntry = { sig, entries: [] };
+      }
+    } else {
+      setSearchIndexCache(meta.id, idxEntry);
+    }
+
+    const hit = matchConversationFromIndex(meta, idxEntry, qLower);
+    if (hit) hits.push(hit);
+  }
+
+  return sortAndSliceSearchHits(hits, limit);
 }
 
 function scoreMatch(name, relPath, q) {
@@ -2566,6 +2666,8 @@ module.exports = {
   searchWorkspaceFiles,
   listWorkspaceDirectory,
   searchConversationsFullText,
+  searchConversationsFullTextAsync,
+  invalidateSearchIndex,
   scanCliConversations,
   loadCliTranscript,
   findSwarmDirForConversation,

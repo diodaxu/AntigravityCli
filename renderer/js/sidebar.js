@@ -118,7 +118,9 @@
         const wsName = c.cwd ? AG.folderBaseName(c.cwd) : '';
         const dualHit = q ? hitMap.get(c.id) : null;
         const hasBodyMatch = Boolean(dualHit && (dualHit.matchIn === 'content' || dualHit.matchIn === 'both'));
-        const searchQueryAttr = hasBodyMatch ? ` data-search-query="${AG.escapeHtml(AG.state.searchQuery.trim())}"` : '';
+        const searchQueryAttr = hasBodyMatch
+          ? ` data-search-query="${AG.escapeHtml(AG.state.searchQuery.trim())}"${Number.isInteger(dualHit.msgIdx) && dualHit.msgIdx >= 0 ? ` data-search-msg-idx="${dualHit.msgIdx}"` : ''}`
+          : '';
 
         const batchMode = Boolean(AG.state.batchMode);
         const isChecked = batchMode && AG.state.batchSelected.has(c.id);
@@ -170,7 +172,7 @@
       html += `<div class="conv-group-label">正文全文命中 (${contentHits.length})</div>`;
       for (const h of contentHits) {
         const isActive = AG.state.activeConv && AG.state.activeConv.id === h.convId;
-        html += `<div class="conv-item conv-content-hit ${isActive ? 'active' : ''}" data-conv-id="${AG.escapeHtml(h.convId)}" data-search-query="${AG.escapeHtml(AG.state.searchQuery.trim())}" tabindex="0" role="button" aria-current="${isActive ? 'true' : 'false'}">
+        html += `<div class="conv-item conv-content-hit ${isActive ? 'active' : ''}" data-conv-id="${AG.escapeHtml(h.convId)}" data-search-query="${AG.escapeHtml(AG.state.searchQuery.trim())}"${Number.isInteger(h.msgIdx) && h.msgIdx >= 0 ? ` data-search-msg-idx="${h.msgIdx}"` : ''} tabindex="0" role="button" aria-current="${isActive ? 'true' : 'false'}">
           <div class="conv-item-main">
             <div class="conv-item-title" title="${AG.escapeHtml(h.title || '新对话')}">${AG.escapeHtml(h.title || '新对话')}</div>
             <div class="conv-hit-snippet">${AG.highlightSearchText ? AG.highlightSearchText(h.snippet || '', AG.state.searchQuery.trim()) : AG.escapeHtml(h.snippet || '')}</div>

@@ -67,6 +67,7 @@
     messageQueues: new Map(),
     unreadConvIds: new Set(),
     drafts: new Map(),
+    scrollPositions: new Map(),
     attachedFiles: [],
     searchQuery: '',
     sidebarFilter: 'all', // 'all' | 'workspace' | 'running' | 'pinned'
@@ -217,6 +218,8 @@
     activeConvId: $('active-conv-id'),
     sessionUsage: $('session-usage'),
     btnResumeTerminal: $('btn-resume-terminal'),
+    btnChatOutline: $('btn-chat-outline'),
+    chatOutlinePopover: $('chat-outline-popover'),
     btnFindInChat: $('btn-find-in-chat'),
     btnExportMd: $('btn-export-md'),
     findBar: $('find-bar'),
@@ -295,6 +298,7 @@
     setEffort: $('set-effort'),
     setMode: $('set-mode'),
     setSendKey: $('set-send-key'),
+    setUiZoom: $('set-ui-zoom'),
     setSkipPerm: $('set-skip-perm'),
     setSandbox: $('set-sandbox'),
     setNotify: $('set-notify'),
@@ -464,6 +468,7 @@
     if (except !== 'account' && typeof AG.closeAccountPopover === 'function') AG.closeAccountPopover();
     if (except !== 'quota' && typeof AG.closeQuotaPopover === 'function') AG.closeQuotaPopover();
     if (except !== 'context' && typeof AG.closeContextPopover === 'function') AG.closeContextPopover();
+    if (except !== 'outline' && typeof AG.closeChatOutline === 'function') AG.closeChatOutline();
   };
 
   AG.parseLocalFileLink = function parseLocalFileLink(href) {

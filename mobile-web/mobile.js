@@ -101,7 +101,11 @@
     wsConsecutiveFails: 0,
     wsProbingAlt: false,
     _healingConn: false,
-    feedLimit: 25,
+    feedLimit: 30,
+    convStartIndex: 0,
+    convTotalMessages: 0,
+    convOutline: [],
+    loadingOlderMsgs: false,
     modelSearch: '',
     modelPickerMode: 'main', // 'main' | 'worker'
     shellBusy: false,
@@ -317,6 +321,9 @@
     if (Native && typeof Native.setSystemBarTheme === 'function') {
       Native.setSystemBarTheme(state.theme === 'light');
     }
+    if (typeof rerenderMobileMermaidForTheme === 'function') {
+      rerenderMobileMermaidForTheme();
+    }
   }
 
   // Lightweight Offline XSS-Safe Markdown Renderer (with GFM Alerts, clickable file links, wrap toggle & streaming fence guard)
@@ -505,6 +512,12 @@
       const cleanCode = code.replace(/\r?\n[ \t]*$/, '');
       const b64 = utf8ToBase64(cleanCode);
       const lineCnt = cleanCode ? cleanCode.split(/\r?\n/).length : 0;
+      if (String(lang || '').trim().toLowerCase() === 'mermaid' && cleanCode.trim()) {
+        codeBlocks.push(
+          `<div class="md-code m-mermaid-block" data-m-mermaid-b64="${b64}" data-m-mermaid-state="pending"><div class="md-code-head"><span>Mermaid 图表${lineCnt ? ` · ${lineCnt}行` : ''}<span class="m-mermaid-status"></span></span><div class="md-code-acts"><button class="md-copy-btn" data-m-mermaid-toggle="1" type="button" style="display:none">源码</button><button class="md-copy-btn" data-m-mermaid-zoom="1" type="button" style="display:none">放大</button><button class="md-copy-btn" data-copy-b64="${b64}" type="button">复制</button></div></div><div class="m-mermaid-canvas" style="display:none"></div><pre class="m-mermaid-source"><code>${esc(cleanCode)}</code></pre></div>`
+        );
+        return `\u0000CODE${idx}\u0000`;
+      }
       const renderedCode = highlightCode(cleanCode, lang || '');
       codeBlocks.push(
         `<div class="md-code"><div class="md-code-head"><span>${esc(lang || 'code')}${lineCnt ? ` · ${lineCnt}行` : ''}</span><div class="md-code-acts"><button class="md-copy-btn" data-wrap-code="1" type="button">换行</button><button class="md-copy-btn" data-copy-b64="${b64}" type="button">复制</button></div></div><pre><code>${renderedCode}</code></pre></div>`
@@ -2265,13 +2278,19 @@
     const wasRunning = Boolean(prevRunInfo || (conv.messages || []).some((m) => m.role === 'assistant' && m.streaming));
     const myGen = ++state.convSyncGen;
     try {
-      const res = await apiFetch(`/api/conversations/${encodeURIComponent(targetConvId)}`);
+      const keepCount = Math.max(30, Math.min(200, state.activeConv?.messages?.length || state.feedLimit || 30));
+      const res = await apiFetch(`/api/conversations/${encodeURIComponent(targetConvId)}?limit=${keepCount}`);
       // Discard stale HTTP response if user sent a message, switched chats, or WS received newer run events!
       if (myGen !== state.convSyncGen || !res?.conversation || state.activeConv?.id !== targetConvId) return;
 
-      const prevSig = getConvRenderSignature(state.activeConv);
+      const prevConv = state.activeConv;
+      const prevStartIdx = state.convStartIndex || 0;
+      const prevSig = getConvRenderSignature(prevConv);
       const nextSig = getConvRenderSignature(res.conversation);
       state.activeConv = res.conversation;
+      state.convStartIndex = Number(res.pagination?.startIndex) || 0;
+      state.convTotalMessages = Number(res.pagination?.totalMessages) || (res.conversation.messages?.length || 0);
+      if (Array.isArray(res.outline)) state.convOutline = res.outline;
       const lastA = [...(res.conversation.messages || [])].reverse().find((m) => m.role === 'assistant');
       if (res.isRunning) {
         state.activeRuns[targetConvId] = state.activeRuns[targetConvId] || {
@@ -2288,7 +2307,32 @@
       renderQueueBar();
       updateRunningIndicators();
       if (nextSig !== prevSig) {
-        renderFeed(true);
+        // Fast incremental path: when message list prefix matches and only the trailing assistant message updated, patch in place!
+        const prevMsgs = Array.isArray(prevConv?.messages) ? prevConv.messages : [];
+        const nextMsgs = Array.isArray(res.conversation.messages) ? res.conversation.messages : [];
+        let patchedInPlace = false;
+        if (
+          prevStartIdx === state.convStartIndex &&
+          prevMsgs.length === nextMsgs.length &&
+          nextMsgs.length > 0 &&
+          nextMsgs[nextMsgs.length - 1]?.role === 'assistant' &&
+          nextMsgs[nextMsgs.length - 1]?.id &&
+          prevMsgs[prevMsgs.length - 1]?.id === nextMsgs[nextMsgs.length - 1]?.id
+        ) {
+          let prefixSame = true;
+          for (let i = 0; i < nextMsgs.length - 1; i++) {
+            if (prevMsgs[i]?.id !== nextMsgs[i]?.id) {
+              prefixSame = false;
+              break;
+            }
+          }
+          if (prefixSame) {
+            patchedInPlace = patchStreamingMessage(nextMsgs[nextMsgs.length - 1], nextMsgs.length - 1);
+          }
+        }
+        if (!patchedInPlace) {
+          renderFeed(true);
+        }
       }
       // If a running turn transitioned to finished while WS was disconnected, still trigger completion notification!
       if (wasRunning && !res.isRunning && lastA && !lastA.streaming) {
@@ -3171,7 +3215,11 @@
   function createNewChat(closeDrawerFlag = true) {
     saveCurrentDraft();
     state.convSyncGen++;
-    state.feedLimit = 25;
+    state.feedLimit = 30;
+    state.convStartIndex = 0;
+    state.convTotalMessages = 0;
+    state.convOutline = [];
+    state.loadingOlderMsgs = false;
     state.expandedInlineWorkers.clear();
     state.inlineSteerDrafts = {};
     state.chatOrchSig = '';
@@ -3213,7 +3261,11 @@
     saveCurrentDraft();
     closeDrawer();
     state.unreadIds.delete(id);
-    state.feedLimit = 25;
+    state.feedLimit = 30;
+    state.convStartIndex = 0;
+    state.convTotalMessages = 0;
+    state.convOutline = [];
+    state.loadingOlderMsgs = false;
     if (prevId !== id) {
       state.expandedInlineWorkers.clear();
       state.inlineSteerDrafts = {};
@@ -3242,9 +3294,13 @@
     }
     const myGen = ++state.convSyncGen;
     try {
-      const res = await apiFetch(`/api/conversations/${encodeURIComponent(id)}`);
+      const res = await apiFetch(`/api/conversations/${encodeURIComponent(id)}?limit=30`);
       if (myGen !== state.convSyncGen || !res.conversation) return;
       state.activeConv = res.conversation;
+      state.convStartIndex = Number(res.pagination?.startIndex) || 0;
+      state.convTotalMessages = Number(res.pagination?.totalMessages) || (res.conversation.messages?.length || 0);
+      state.convOutline = Array.isArray(res.outline) ? res.outline : [];
+      state.feedLimit = Math.max(30, res.conversation.messages?.length || 30);
       state.orchData = null;
       updateOrchestrationUI();
       saveActiveHostLastConv(res.conversation.id || id);
@@ -3287,14 +3343,15 @@
   function computeContextInfo() {
     const conv = state.activeConv;
     const modelId = conv?.model || state.settings.model || '';
-    let latest = 0;
-    let compacted = false;
-    let totalIn = 0;
-    let totalOut = 0;
-    let totalCache = 0;
+    const srvSum = state.convStartIndex > 0 && conv?._serverContextSummary ? conv._serverContextSummary : null;
+    let latest = srvSum ? (srvSum.latestContext || 0) : 0;
+    let compacted = srvSum ? Boolean(srvSum.compacted) : false;
+    let totalIn = srvSum ? (srvSum.totalIn || 0) : 0;
+    let totalOut = srvSum ? (srvSum.totalOut || 0) : 0;
+    let totalCache = srvSum ? (srvSum.totalCache || 0) : 0;
     for (const m of conv?.messages || []) {
       if (m.role !== 'assistant') continue;
-      if (m.usage) {
+      if (!srvSum && m.usage) {
         totalIn += m.usage.input_tokens || 0;
         totalOut += m.usage.output_tokens || 0;
         totalCache += m.usage.cache_read_tokens || 0;
@@ -3706,6 +3763,57 @@
     $('btn-m-scroll-bottom').style.display = 'none';
   }
 
+  function extractMobileTouchedFiles(m) {
+    if (!m || m.role !== 'assistant') return [];
+    const blocks =
+      Array.isArray(m.blocks) && m.blocks.length > 0
+        ? m.blocks
+        : Array.isArray(m.tools)
+        ? m.tools.map((tool) => ({ type: 'tool', tool }))
+        : [];
+    const map = new Map();
+    for (const b of blocks) {
+      if (!b || b.type !== 'tool' || !b.tool) continue;
+      const name = String(b.tool.name || '').toLowerCase();
+      if (!/write|edit|replace|patch|notebook_edit/.test(name)) continue;
+      const p = b.tool.parameters;
+      const fp = p && typeof p === 'object'
+        ? (p.Path || p.TargetFile || p.AbsolutePath || p.path || p.file_path || '')
+        : '';
+      if (!fp || typeof fp !== 'string') continue;
+      const key = fp.replace(/\\/g, '/').toLowerCase();
+      const action = /write/.test(name) ? 'W' : 'E';
+      const prev = map.get(key);
+      map.set(key, {
+        fullPath: fp,
+        name: shortName(fp) || fp,
+        action: prev?.action === 'W' ? 'W' : action,
+        count: (prev?.count || 0) + 1
+      });
+    }
+    return Array.from(map.values());
+  }
+
+  function buildMobileTouchedFilesHtml(m) {
+    if (!m || m.streaming) return '';
+    const touched = extractMobileTouchedFiles(m);
+    if (touched.length === 0) return '';
+    const maxShown = 8;
+    const shown = touched.slice(0, maxShown);
+    const extra = touched.length - shown.length;
+    const chipsHtml = shown
+      .map(
+        (f) => `<button type="button" class="m-tf-chip" data-preview-file="${esc(f.fullPath)}" title="点击预览：${esc(f.fullPath)}">
+          <span class="m-tf-act act-${f.action}">${f.action === 'W' ? '写' : '改'}</span>
+          <span class="m-tf-name">${esc(f.name)}</span>
+          ${f.count > 1 ? `<span class="m-tf-cnt">×${f.count}</span>` : ''}
+        </button>`
+      )
+      .join('');
+    const moreHtml = extra > 0 ? `<span class="m-tf-more">+${extra} 个文件</span>` : '';
+    return `<div class="m-touched-files"><span class="m-tf-label">本轮改动 (${touched.length})</span><div class="m-tf-list">${chipsHtml}${moreHtml}</div></div>`;
+  }
+
   function renderMessageItemHtml(m, idx, openKeys) {
     const conv = state.activeConv;
     const msgIdAttr = esc(m.id || `idx-${idx}`);
@@ -3714,7 +3822,7 @@
         ? `<div class="msg-user-att">${m.attachments.map((a) => `<span class="msg-att-chip" data-preview-file="${esc(a.path || '')}">📎 ${esc(a.name || shortName(a.path))}</span>`).join('')}</div>`
         : '';
       const clk = fmtClock(m.timestamp);
-      return `<div class="msg-row user" data-msg-id="${msgIdAttr}">${atts}<div class="msg-bubble-user">${esc(m.displayText ?? m.text ?? '')}</div><div class="msg-user-meta">${clk ? `<span>${clk}</span>` : ''}<button class="msg-foot-btn" data-copy-user="${idx}" type="button">复制</button><button class="msg-foot-btn" data-edit-user="${idx}" type="button">编辑</button></div></div>`;
+      return `<div class="msg-row user" data-msg-id="${msgIdAttr}" data-msg-idx="${idx}">${atts}<div class="msg-bubble-user">${esc(m.displayText ?? m.text ?? '')}</div><div class="msg-user-meta">${clk ? `<span>${clk}</span>` : ''}<button class="msg-foot-btn" data-copy-user="${idx}" type="button">复制</button><button class="msg-foot-btn" data-edit-user="${idx}" type="button">编辑</button></div></div>`;
     }
     const runInfo = conv ? (state.activeRuns[conv.id] || (conv.conversationId && state.activeRuns[conv.conversationId])) : null;
     const elapsedTxt = m.streaming && runInfo?.startedAt ? `${((Date.now() - runInfo.startedAt) / 1000).toFixed(1)}s` : '';
@@ -3724,11 +3832,12 @@
     const errBox = m.error
       ? `<div class="m-error-box"><span>${esc(m.error)}</span><button class="m-retry-btn" data-retry-idx="${idx}" type="button">↻ 重试</button></div>`
       : '';
+    const touched = !m.streaming ? buildMobileTouchedFilesHtml(m) : '';
     const foot = !m.streaming ? buildAssistantFooterHtml(m, idx) : '';
-    return `<div class="msg-row assistant" data-msg-id="${msgIdAttr}">
+    return `<div class="msg-row assistant" data-msg-id="${msgIdAttr}" data-msg-idx="${idx}">
       <div class="msg-assistant-head"><span class="msg-avatar">A</span><span>Antigravity</span></div>
       <div class="msg-blocks">${renderBlocksHtml(m, openKeys)}</div>
-      ${live}${errBox}${foot}
+      ${live}${errBox}${touched}${foot}
     </div>`;
   }
 
@@ -3849,6 +3958,17 @@
       oldErr.remove();
     }
 
+    const oldTouched = target.querySelector(':scope > .m-touched-files');
+    const touchedHtml = !msg.streaming ? buildMobileTouchedFilesHtml(msg) : '';
+    if (touchedHtml) {
+      wrap.innerHTML = touchedHtml;
+      const tfNode = wrap.firstElementChild;
+      if (oldTouched && tfNode) oldTouched.replaceWith(tfNode);
+      else if (tfNode) target.appendChild(tfNode);
+    } else if (oldTouched) {
+      oldTouched.remove();
+    }
+
     const oldFoot = target.querySelector(':scope > .msg-foot');
     if (!msg.streaming) {
       wrap.innerHTML = buildAssistantFooterHtml(msg, idx);
@@ -3861,6 +3981,9 @@
 
     renderInChatSubagents(false);
     updateContextRing();
+    if (!msg.streaming && target.querySelector('.m-mermaid-block[data-m-mermaid-state="pending"]')) {
+      renderMobileMermaidInContainer(target);
+    }
     if (shouldStick) scrollFeedToBottom();
     return true;
   }
@@ -3872,6 +3995,7 @@
     updateContextRing();
 
     if (!conv || !conv.messages || conv.messages.length === 0) {
+      inner.dataset.renderedConvId = '';
       inner.innerHTML = `<div class="m-welcome">
         <h2>电脑端 Antigravity 已就绪</h2>
         <p>直接发送指令，电脑将实时执行并同步完整过程到手机</p>
@@ -3886,24 +4010,93 @@
       return;
     }
 
-    // Preserve open state of expanded thinking/tool cards across streaming/polling refreshes
+    const total = conv.messages.length;
+    const startIdx = Math.max(0, total - (state.feedLimit || 30));
+    const serverHidden = Math.max(0, state.convStartIndex || 0);
+    const totalHidden = startIdx + serverHidden;
+    const totalAll = Math.max(total + serverHidden, state.convTotalMessages || total);
+    const loadOlderHtml = totalHidden > 0
+      ? `<button class="m-load-older-btn" id="btn-m-load-older" type="button" ${state.loadingOlderMsgs ? 'disabled' : ''}>${
+          state.loadingOlderMsgs ? '正在加载更早消息…' : `↑ 加载更早的 ${totalHidden} 条消息（共 ${totalAll} 条）`
+        }</button>`
+      : '';
+
+    const showToolsSig = String(Boolean(state.settings?.showToolSteps));
+    // Incremental fast-path: if the same conversation is mounted with identical visible prefix rows,
+    // only append/update the trailing 1-3 rows instead of destroying & re-parsing the entire feed DOM!
+    const existingRows =
+      inner.dataset.renderedConvId === conv.id && inner.dataset.showToolsSig === showToolsSig
+        ? Array.from(inner.querySelectorAll(':scope > .msg-row[data-msg-id]'))
+        : [];
+    const expectedCount = total - startIdx;
+    if (
+      existingRows.length > 0 &&
+      existingRows.length <= expectedCount &&
+      expectedCount - existingRows.length <= 3 &&
+      Number(existingRows[0].dataset.msgIdx) === startIdx
+    ) {
+      let prefixMatches = true;
+      for (let i = 0; i < existingRows.length; i++) {
+        const m = conv.messages[startIdx + i];
+        const expectedId = String(m?.id || `idx-${startIdx + i}`);
+        if (existingRows[i].dataset.msgId !== expectedId) {
+          prefixMatches = false;
+          break;
+        }
+      }
+      if (prefixMatches) {
+        // Keep load-older button synced if present/needed
+        const oldBtn = inner.querySelector(':scope > #btn-m-load-older');
+        if (loadOlderHtml) {
+          const tmp = document.createElement('div');
+          tmp.innerHTML = loadOlderHtml;
+          if (oldBtn && tmp.firstElementChild) oldBtn.replaceWith(tmp.firstElementChild);
+          else if (tmp.firstElementChild) inner.prepend(tmp.firstElementChild);
+        } else if (oldBtn) {
+          oldBtn.remove();
+        }
+        // Patch the last previously-existing assistant row in case it changed, then append newly added rows
+        const lastExistingIdx = startIdx + existingRows.length - 1;
+        const lastExistingMsg = conv.messages[lastExistingIdx];
+        if (lastExistingMsg?.role === 'assistant') {
+          patchStreamingMessage(lastExistingMsg, lastExistingIdx);
+        }
+        if (expectedCount > existingRows.length) {
+          const frag = document.createDocumentFragment();
+          const tmp = document.createElement('div');
+          for (let idx = startIdx + existingRows.length; idx < total; idx++) {
+            tmp.innerHTML = renderMessageItemHtml(conv.messages[idx], idx, new Set());
+            while (tmp.firstElementChild) frag.appendChild(tmp.firstElementChild);
+          }
+          inner.appendChild(frag);
+        }
+        renderInChatSubagents(false, false);
+        if (inner.querySelector('.m-mermaid-block[data-m-mermaid-state="pending"]')) {
+          renderMobileMermaidInContainer(inner);
+        }
+        if (shouldStick) scrollFeedToBottom();
+        return;
+      }
+    }
+
+    // Preserve open state of expanded thinking/tool cards across full re-renders
     const openKeys = new Set();
     inner.querySelectorAll('.think-card.open[data-card-key], .tool-card.open[data-card-key]').forEach((el) => {
       openKeys.add(el.dataset.cardKey);
     });
 
-    const total = conv.messages.length;
-    const startIdx = Math.max(0, total - (state.feedLimit || 25));
-    const loadOlderHtml = startIdx > 0
-      ? `<button class="m-load-older-btn" id="btn-m-load-older" type="button">↑ 加载更早的 ${startIdx} 条消息（共 ${total} 条）</button>`
-      : '';
     const itemsHtml = [];
     for (let idx = startIdx; idx < total; idx++) {
       itemsHtml.push(renderMessageItemHtml(conv.messages[idx], idx, openKeys));
     }
+    inner.dataset.renderedConvId = conv.id;
+    inner.dataset.showToolsSig = showToolsSig;
     inner.innerHTML = loadOlderHtml + itemsHtml.join('');
 
     renderInChatSubagents(false, true);
+    if (inner.querySelector('.m-mermaid-block')) {
+      renderMobileMermaidInContainer(inner);
+    }
     if (shouldStick) scrollFeedToBottom();
   }
 
@@ -4570,6 +4763,9 @@
       </div>`;
     }).join('');
 
+    if (feed.querySelector('.m-mermaid-block')) {
+      renderMobileMermaidInContainer(feed);
+    }
     if (stickIfNear && wasNearBottom) {
       feed.scrollTop = feed.scrollHeight;
     }
@@ -8255,6 +8451,431 @@
     cur.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 
+  // On-demand Mobile Mermaid Diagram Renderer (lazy-fetched from PC bridge /vendor/mermaid.min.js)
+  const mMermaidCache = new Map();
+  let mMermaidLoadPromise = null;
+  let mMermaidLastTheme = '';
+  let mMermaidSeq = 0;
+  let mMermaidChain = Promise.resolve();
+  let mMermaidModalScale = 1;
+
+  function ensureMobileMermaidLoaded() {
+    if (window.mermaid && typeof window.mermaid.render === 'function') {
+      return Promise.resolve(window.mermaid);
+    }
+    if (mMermaidLoadPromise) return mMermaidLoadPromise;
+    const base = String(state.host?.url || (location.protocol.startsWith('http') ? location.origin : '')).replace(/\/+$/, '');
+    if (!base) return Promise.reject(new Error('未连接电脑，无法加载图表引擎'));
+    mMermaidLoadPromise = (async () => {
+      const resp = await fetch(`${base}/vendor/mermaid.min.js`, { cache: 'force-cache' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const code = await resp.text();
+      const blobUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+      await new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = blobUrl;
+        s.onload = () => {
+          URL.revokeObjectURL(blobUrl);
+          resolve();
+        };
+        s.onerror = () => {
+          URL.revokeObjectURL(blobUrl);
+          reject(new Error('mermaid script load failed'));
+        };
+        document.head.appendChild(s);
+      });
+      if (!window.mermaid || typeof window.mermaid.render !== 'function') {
+        throw new Error('mermaid export missing');
+      }
+      return window.mermaid;
+    })().catch((err) => {
+      mMermaidLoadPromise = null;
+      throw err;
+    });
+    return mMermaidLoadPromise;
+  }
+
+  function configureMobileMermaidTheme(lib, theme) {
+    if (mMermaidLastTheme === theme) return;
+    const isLight = theme === 'light';
+    lib.initialize({
+      startOnLoad: false,
+      securityLevel: 'strict',
+      suppressErrorRendering: true,
+      theme: isLight ? 'default' : 'dark',
+      fontFamily: 'system-ui, -apple-system, "PingFang SC", sans-serif',
+      flowchart: { useMaxWidth: true, htmlLabels: true, curve: 'basis', padding: 12 },
+      sequence: { useMaxWidth: true, mirrorActors: false },
+      themeVariables: isLight
+        ? { background: '#ffffff', primaryColor: '#eef2ff', primaryTextColor: '#0f172a', primaryBorderColor: '#818cf8', lineColor: '#64748b' }
+        : { background: '#0f1420', primaryColor: '#1b2338', primaryTextColor: '#e2e8f0', primaryBorderColor: '#6366f1', lineColor: '#94a3b8', clusterBkg: '#111726', clusterBorder: '#334155', edgeLabelBackground: '#131a2a' }
+    });
+    mMermaidLastTheme = theme;
+  }
+
+  function applyMobileMermaidBlockView(blockEl, svgHtml, theme, errorMsg = '') {
+    if (!blockEl || !blockEl.isConnected) return;
+    const canvasEl = blockEl.querySelector('.m-mermaid-canvas');
+    const sourceEl = blockEl.querySelector('.m-mermaid-source');
+    const statusEl = blockEl.querySelector('.m-mermaid-status');
+    const toggleBtn = blockEl.querySelector('[data-m-mermaid-toggle]');
+    const zoomBtn = blockEl.querySelector('[data-m-mermaid-zoom]');
+
+    if (svgHtml) {
+      blockEl.dataset.mMermaidState = 'rendered';
+      blockEl.dataset.mMermaidTheme = theme;
+      if (canvasEl) canvasEl.innerHTML = svgHtml;
+      const showSource = blockEl.dataset.viewMode === 'source';
+      if (canvasEl) canvasEl.style.display = showSource ? 'none' : 'flex';
+      if (sourceEl) sourceEl.style.display = showSource ? 'block' : 'none';
+      if (toggleBtn) {
+        toggleBtn.style.display = 'inline-flex';
+        toggleBtn.textContent = showSource ? '图表' : '源码';
+      }
+      if (zoomBtn) zoomBtn.style.display = 'inline-flex';
+      if (statusEl) {
+        statusEl.textContent = '';
+        statusEl.classList.remove('is-error');
+      }
+    } else {
+      blockEl.dataset.mMermaidState = 'error';
+      blockEl.dataset.mMermaidTheme = theme;
+      if (canvasEl) {
+        canvasEl.innerHTML = '';
+        canvasEl.style.display = 'none';
+      }
+      if (sourceEl) sourceEl.style.display = 'block';
+      if (toggleBtn) toggleBtn.style.display = 'none';
+      if (zoomBtn) zoomBtn.style.display = 'none';
+      if (statusEl) {
+        statusEl.textContent = ' · 渲染失败，已显示源码';
+        statusEl.title = String(errorMsg || '');
+        statusEl.classList.add('is-error');
+      }
+    }
+  }
+
+  function renderSingleMobileMermaid(source, b64, theme) {
+    const cacheKey = `${theme}|${b64}`;
+    if (mMermaidCache.has(cacheKey)) {
+      const hit = mMermaidCache.get(cacheKey);
+      mMermaidCache.delete(cacheKey);
+      mMermaidCache.set(cacheKey, hit);
+      return Promise.resolve({ ok: true, svg: hit });
+    }
+    const task = async () => {
+      if (mMermaidCache.has(cacheKey)) return { ok: true, svg: mMermaidCache.get(cacheKey) };
+      const lib = await ensureMobileMermaidLoaded();
+      configureMobileMermaidTheme(lib, theme);
+      const id = `ag-mmmd-${++mMermaidSeq}`;
+      try {
+        const res = await lib.render(id, source);
+        const svg = typeof res === 'string' ? res : res?.svg || '';
+        if (!svg || !svg.includes('<svg')) throw new Error('Empty SVG');
+        while (mMermaidCache.size >= 60) {
+          const oldest = mMermaidCache.keys().next().value;
+          mMermaidCache.delete(oldest);
+        }
+        mMermaidCache.set(cacheKey, svg);
+        return { ok: true, svg };
+      } catch (err) {
+        try {
+          document.getElementById(`d${id}`)?.remove();
+          document.getElementById(id)?.remove();
+        } catch {}
+        return { ok: false, error: err?.message || String(err) };
+      }
+    };
+    const p = mMermaidChain.then(task, task);
+    mMermaidChain = p.catch(() => {});
+    return p;
+  }
+
+  async function renderMobileMermaidInContainer(rootEl, opts = {}) {
+    if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return 0;
+    const blocks = Array.from(rootEl.querySelectorAll('.m-mermaid-block[data-m-mermaid-b64]'));
+    if (blocks.length === 0) return 0;
+    const theme = state.theme === 'light' ? 'light' : 'dark';
+    const force = Boolean(opts?.force);
+    const wasNearBottom = rootEl === $('m-feed-inner') && isFeedNearBottom();
+    let count = 0;
+
+    for (const blockEl of blocks) {
+      if (!blockEl.isConnected) continue;
+      // Skip rendering partial streaming blocks until stream completes
+      const row = blockEl.closest('.msg-row.assistant');
+      if (row && row.querySelector(':scope > .m-streaming')) continue;
+      if (!force && blockEl.dataset.mMermaidState === 'rendered' && blockEl.dataset.mMermaidTheme === theme) continue;
+      const b64 = blockEl.dataset.mMermaidB64 || '';
+      const source = base64ToUtf8(b64).trim();
+      if (!source) continue;
+
+      const statusEl = blockEl.querySelector('.m-mermaid-status');
+      if (!mMermaidCache.has(`${theme}|${b64}`) && statusEl && blockEl.dataset.mMermaidState !== 'rendered') {
+        statusEl.textContent = ' · 加载图表中…';
+        statusEl.classList.remove('is-error');
+      }
+      try {
+        const res = await renderSingleMobileMermaid(source, b64, theme);
+        if (!blockEl.isConnected) continue;
+        if (res.ok) {
+          applyMobileMermaidBlockView(blockEl, res.svg, theme);
+          count++;
+        } else {
+          applyMobileMermaidBlockView(blockEl, '', theme, res.error);
+        }
+      } catch (err) {
+        if (blockEl.isConnected) applyMobileMermaidBlockView(blockEl, '', theme, err?.message || '');
+      }
+    }
+    if (count > 0 && wasNearBottom) scrollFeedToBottom();
+    return count;
+  }
+
+  function rerenderMobileMermaidForTheme() {
+    const feed = $('m-feed-inner');
+    const sc = $('m-sidechat-feed');
+    if (feed) renderMobileMermaidInContainer(feed, { force: true });
+    if (sc) renderMobileMermaidInContainer(sc, { force: true });
+  }
+
+  function openMobileMermaidModal(blockEl) {
+    const svg = blockEl?.querySelector('.m-mermaid-canvas')?.innerHTML || '';
+    if (!svg) return;
+    let modal = document.getElementById('m-mermaid-modal');
+    if (!modal) {
+      modal = document.createElement('div');
+      modal.id = 'm-mermaid-modal';
+      modal.className = 'm-mermaid-modal';
+      modal.style.display = 'none';
+      modal.innerHTML = `<div class="m-modal-head">
+        <div class="m-modal-title-wrap"><div class="m-modal-title">Mermaid 图表</div><div class="m-modal-sub" id="m-mmd-zoom-sub">100% · 可滑动浏览</div></div>
+        <button class="c-btn-sec" data-m-mmd-act="out" type="button" style="height:34px;padding:0 10px">−</button>
+        <button class="c-btn-sec" data-m-mmd-act="in" type="button" style="height:34px;padding:0 10px">+</button>
+        <button class="c-btn-sec" data-m-mmd-act="reset" type="button" style="height:34px;padding:0 10px;font-size:12px">重置</button>
+        <button class="m-icon-btn" data-m-mmd-act="close" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="m-mermaid-modal-stage"><div class="m-mermaid-modal-canvas" id="m-mmd-modal-canvas"></div></div>`;
+      document.body.appendChild(modal);
+      modal.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-m-mmd-act]');
+        if (!btn) return;
+        const act = btn.dataset.mMmdAct;
+        const canvas = $('m-mmd-modal-canvas');
+        const sub = $('m-mmd-zoom-sub');
+        if (act === 'close') {
+          closeMobileMermaidModal();
+          return;
+        }
+        if (act === 'in') mMermaidModalScale = Math.min(3.5, mMermaidModalScale * 1.25);
+        else if (act === 'out') mMermaidModalScale = Math.max(0.4, mMermaidModalScale / 1.25);
+        else if (act === 'reset') mMermaidModalScale = 1;
+        if (canvas) canvas.style.transform = `scale(${mMermaidModalScale})`;
+        if (sub) sub.textContent = `${Math.round(mMermaidModalScale * 100)}% · 可滑动浏览`;
+      });
+    }
+    mMermaidModalScale = 1;
+    const canvas = $('m-mmd-modal-canvas');
+    const sub = $('m-mmd-zoom-sub');
+    if (canvas) {
+      canvas.innerHTML = svg;
+      canvas.style.transform = 'scale(1)';
+    }
+    if (sub) sub.textContent = '100% · 可滑动浏览';
+    modal.style.display = 'flex';
+  }
+
+  function closeMobileMermaidModal() {
+    const modal = document.getElementById('m-mermaid-modal');
+    if (modal) modal.style.display = 'none';
+  }
+
+  document.addEventListener('click', (e) => {
+    const tog = e.target.closest('[data-m-mermaid-toggle]');
+    if (tog) {
+      const block = tog.closest('.m-mermaid-block');
+      if (!block || block.dataset.mMermaidState !== 'rendered') return;
+      e.stopPropagation();
+      const showSource = block.dataset.viewMode !== 'source';
+      block.dataset.viewMode = showSource ? 'source' : 'diagram';
+      const canvasEl = block.querySelector('.m-mermaid-canvas');
+      const sourceEl = block.querySelector('.m-mermaid-source');
+      if (canvasEl) canvasEl.style.display = showSource ? 'none' : 'flex';
+      if (sourceEl) sourceEl.style.display = showSource ? 'block' : 'none';
+      tog.textContent = showSource ? '图表' : '源码';
+      return;
+    }
+    const zoom = e.target.closest('[data-m-mermaid-zoom]');
+    if (zoom) {
+      const block = zoom.closest('.m-mermaid-block');
+      if (block && block.dataset.mMermaidState === 'rendered') {
+        e.stopPropagation();
+        openMobileMermaidModal(block);
+      }
+    }
+  });
+
+  // Mobile Prompt Outline / Quick Jump Modal
+  function buildMobileOutlineEntries() {
+    const conv = state.activeConv;
+    const msgs = Array.isArray(conv?.messages) ? conv.messages : [];
+    const baseStart = Math.max(0, state.convStartIndex || 0);
+    const localVisibleStart = baseStart + Math.max(0, msgs.length - (state.feedLimit || 30));
+    const byMsgIdx = new Map();
+
+    if (Array.isArray(state.convOutline) && state.convOutline.length > 0) {
+      for (const it of state.convOutline) {
+        if (!it || !Number.isInteger(it.msgIdx)) continue;
+        byMsgIdx.set(it.msgIdx, {
+          msgIdx: it.msgIdx,
+          turnNum: it.turnNum || 0,
+          preview: String(it.preview || '（空消息）'),
+          timestamp: it.timestamp || 0,
+          folded: it.msgIdx < localVisibleStart
+        });
+      }
+    }
+    // Also merge any newly sent local user messages not yet in server outline
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      if (!m || m.role !== 'user') continue;
+      const gIdx = baseStart + i;
+      if (byMsgIdx.has(gIdx)) {
+        byMsgIdx.get(gIdx).folded = gIdx < localVisibleStart;
+        continue;
+      }
+      const rawTxt = String(m.rawText ?? m.displayText ?? m.text ?? '')
+        .replace(/^\[编排[^\]]*\]\s*/, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const attFallback = Array.isArray(m.attachments) && m.attachments.length > 0
+        ? `[附件: ${m.attachments[0].name || m.attachments.length + ' 项'}]`
+        : '（空消息）';
+      const preview = rawTxt || attFallback;
+      byMsgIdx.set(gIdx, {
+        msgIdx: gIdx,
+        turnNum: 0,
+        preview: preview.length > 68 ? `${preview.slice(0, 68)}…` : preview,
+        timestamp: m.timestamp || 0,
+        folded: gIdx < localVisibleStart
+      });
+    }
+
+    const sorted = Array.from(byMsgIdx.values()).sort((a, b) => a.msgIdx - b.msgIdx);
+    for (let i = 0; i < sorted.length; i++) {
+      sorted[i].turnNum = i + 1;
+    }
+    return sorted;
+  }
+
+  function renderOutlineModalList(query = '') {
+    const listEl = $('m-outline-list');
+    const subEl = $('m-outline-sub');
+    const quickBar = $('m-outline-quick-bar');
+    if (!listEl) return;
+    const entries = buildMobileOutlineEntries();
+    const q = String(query || '').trim().toLowerCase();
+    const filtered = q
+      ? entries.filter((it) => it.preview.toLowerCase().includes(q) || `#${it.turnNum}`.includes(q))
+      : entries;
+
+    if (subEl) {
+      subEl.textContent = q
+        ? `匹配 ${filtered.length} / 共 ${entries.length} 轮提问`
+        : entries.length > 0
+        ? `共 ${entries.length} 轮提问 · 点击快速跳转`
+        : '当前对话暂无历史提问';
+    }
+    if (quickBar) quickBar.style.display = entries.length >= 3 ? 'flex' : 'none';
+
+    if (filtered.length === 0) {
+      listEl.innerHTML = `<div class="m-outline-empty">${entries.length === 0 ? '当前对话暂无历史提问' : '未找到匹配的提问'}</div>`;
+      return;
+    }
+    listEl.innerHTML = filtered
+      .map(
+        (it) => `<button type="button" class="m-outline-item${it.folded ? ' is-folded' : ''}" data-m-outline-idx="${it.msgIdx}">
+          <span class="m-outline-num">#${it.turnNum}</span>
+          <span class="m-outline-text">${esc(it.preview)}</span>
+          <span class="m-outline-meta">
+            ${it.folded ? '<span class="m-outline-folded">历史</span>' : ''}
+            ${it.timestamp ? `<span>${esc(fmtClock(it.timestamp))}</span>` : ''}
+          </span>
+        </button>`
+      )
+      .join('');
+  }
+
+  function openOutlineModal() {
+    const modal = $('m-outline-modal');
+    if (!modal) return;
+    const search = $('m-outline-search');
+    if (search) search.value = '';
+    renderOutlineModalList('');
+    modal.style.display = 'flex';
+    const listEl = $('m-outline-list');
+    if (listEl) listEl.scrollTop = listEl.scrollHeight;
+  }
+
+  function closeOutlineModal() {
+    const modal = $('m-outline-modal');
+    if (modal) modal.style.display = 'none';
+  }
+
+  async function jumpToMobileOutlineMsgIdx(targetGlobalIdx) {
+    const conv = state.activeConv;
+    if (!conv || !conv.id) return;
+    const gIdx = Number(targetGlobalIdx);
+    if (!Number.isInteger(gIdx) || gIdx < 0) return;
+
+    closeOutlineModal();
+
+    // If the target message is still folded on the server, page backwards until it's loaded locally
+    if (gIdx < (state.convStartIndex || 0) && !state.offlineMode) {
+      const targetConvId = conv.id;
+      showToast('正在加载更早对话…');
+      try {
+        while (state.activeConv?.id === targetConvId && gIdx < (state.convStartIndex || 0)) {
+          const curStart = state.convStartIndex || 0;
+          const need = Math.min(200, Math.max(30, curStart - gIdx + 4));
+          const res = await apiFetch(`/api/conversations/${encodeURIComponent(targetConvId)}?limit=${need}&before=${curStart}`);
+          if (state.activeConv?.id !== targetConvId || !Array.isArray(res?.conversation?.messages)) break;
+          const older = res.conversation.messages;
+          if (older.length === 0) break;
+          const existingIds = new Set((state.activeConv.messages || []).map((m) => m?.id).filter(Boolean));
+          const uniqueOlder = older.filter((m) => !m?.id || !existingIds.has(m.id));
+          state.activeConv.messages = [...uniqueOlder, ...(state.activeConv.messages || [])];
+          state.convStartIndex = Number(res.pagination?.startIndex) || 0;
+          state.convTotalMessages = Number(res.pagination?.totalMessages) || state.activeConv.messages.length;
+          state.feedLimit = state.activeConv.messages.length;
+          if (state.convStartIndex >= curStart) break;
+        }
+        renderFeed(false);
+      } catch (err) {
+        showToast(`加载历史消息失败：${err.message}`, true);
+        return;
+      }
+    }
+
+    const localIdx = gIdx - (state.convStartIndex || 0);
+    const msgs = state.activeConv?.messages || [];
+    if (localIdx < 0 || localIdx >= msgs.length) return;
+    const localStart = Math.max(0, msgs.length - (state.feedLimit || 30));
+    if (localIdx < localStart) {
+      state.feedLimit = msgs.length - localIdx;
+      renderFeed(false);
+    }
+
+    const row = $('m-feed-inner')?.querySelector(`.msg-row[data-msg-idx="${localIdx}"]`);
+    if (row) {
+      row.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      row.classList.remove('m-msg-jump-flash');
+      void row.offsetWidth;
+      row.classList.add('m-msg-jump-flash');
+      setTimeout(() => row.classList.remove('m-msg-jump-flash'), 1500);
+    }
+  }
+
   function openInChatFind() {
     $('m-find-bar').style.display = 'flex';
     const inp = $('m-find-input');
@@ -8324,6 +8945,14 @@
   window.onAndroidBack = function () {
     if ($('m-lightbox')?.style.display === 'flex') {
       closeMobileLightbox();
+      return 'handled';
+    }
+    if (document.getElementById('m-mermaid-modal')?.style.display === 'flex') {
+      closeMobileMermaidModal();
+      return 'handled';
+    }
+    if ($('m-outline-modal')?.style.display === 'flex') {
+      closeOutlineModal();
       return 'handled';
     }
     if ($('m-templates-modal')?.style.display === 'flex') {
@@ -8702,6 +9331,31 @@
     };
     $('btn-open-sheet').onclick = () => openSheet();
     $('btn-m-ctx').onclick = () => openSheet('status');
+    if ($('btn-m-outline')) $('btn-m-outline').onclick = () => openOutlineModal();
+    if ($('btn-m-close-outline')) $('btn-m-close-outline').onclick = () => closeOutlineModal();
+    if ($('m-outline-search')) {
+      $('m-outline-search').oninput = (e) => renderOutlineModalList(e.target.value);
+    }
+    if ($('btn-m-outline-top')) {
+      $('btn-m-outline-top').onclick = () => {
+        const entries = buildMobileOutlineEntries();
+        if (entries.length > 0) jumpToMobileOutlineMsgIdx(entries[0].msgIdx);
+      };
+    }
+    if ($('btn-m-outline-bottom')) {
+      $('btn-m-outline-bottom').onclick = () => {
+        const entries = buildMobileOutlineEntries();
+        if (entries.length > 0) jumpToMobileOutlineMsgIdx(entries[entries.length - 1].msgIdx);
+      };
+    }
+    if ($('m-outline-list')) {
+      $('m-outline-list').addEventListener('click', (e) => {
+        const item = e.target.closest('[data-m-outline-idx]');
+        if (item) {
+          jumpToMobileOutlineMsgIdx(Number(item.dataset.mOutlineIdx));
+        }
+      });
+    }
     $('m-sheet-backdrop').onclick = closeSheet;
     $('btn-m-reconnect').onclick = () => {
       showToast('正在探测最佳链路重连…');
@@ -9412,9 +10066,46 @@
       if (e.target.id === 'btn-m-load-older') {
         const feed = $('m-feed');
         const distFromBottom = feed.scrollHeight - feed.scrollTop;
-        state.feedLimit = (state.feedLimit || 25) + 30;
-        renderFeed(false);
-        feed.scrollTop = Math.max(0, feed.scrollHeight - distFromBottom);
+        const conv = state.activeConv;
+        const loadedCount = Array.isArray(conv?.messages) ? conv.messages.length : 0;
+        const localHidden = Math.max(0, loadedCount - (state.feedLimit || 30));
+        if (localHidden > 0) {
+          state.feedLimit = (state.feedLimit || 30) + 30;
+          renderFeed(false);
+          feed.scrollTop = Math.max(0, feed.scrollHeight - distFromBottom);
+          return;
+        }
+        if (state.convStartIndex > 0 && conv?.id && !state.offlineMode && !state.loadingOlderMsgs) {
+          const targetConvId = conv.id;
+          const beforeIdx = state.convStartIndex;
+          state.loadingOlderMsgs = true;
+          renderFeed(false);
+          apiFetch(`/api/conversations/${encodeURIComponent(targetConvId)}?limit=30&before=${beforeIdx}`)
+            .then((res) => {
+              if (state.activeConv?.id !== targetConvId) return;
+              state.loadingOlderMsgs = false;
+              if (!Array.isArray(res?.conversation?.messages)) {
+                renderFeed(false);
+                return;
+              }
+              const older = res.conversation.messages;
+              if (older.length > 0) {
+                const existingIds = new Set((state.activeConv.messages || []).map((m) => m?.id).filter(Boolean));
+                const uniqueOlder = older.filter((m) => !m?.id || !existingIds.has(m.id));
+                state.activeConv.messages = [...uniqueOlder, ...(state.activeConv.messages || [])];
+                state.feedLimit = state.activeConv.messages.length;
+              }
+              state.convStartIndex = Number(res.pagination?.startIndex) || 0;
+              state.convTotalMessages = Number(res.pagination?.totalMessages) || state.activeConv.messages.length;
+              renderFeed(false);
+              feed.scrollTop = Math.max(0, feed.scrollHeight - distFromBottom);
+            })
+            .catch((err) => {
+              state.loadingOlderMsgs = false;
+              renderFeed(false);
+              showToast(`加载历史消息失败：${err.message}`, true);
+            });
+        }
         return;
       }
       const wsPill = e.target.closest('.m-ws-pill');

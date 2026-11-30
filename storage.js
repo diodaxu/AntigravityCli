@@ -47,6 +47,7 @@ const DEFAULT_SETTINGS = {
   skipPermissions: true,
   sandbox: false,
   theme: 'dark',
+  uiZoom: 1,
   sendOnEnter: true,
   notifyOnBackgroundDone: true,
   minimizeToTray: true,
@@ -97,6 +98,33 @@ function atomicWriteJson(filePath, data, { compact = false } = {}) {
       throw err;
     }
   }
+}
+
+async function atomicWriteRawAsync(filePath, rawText, shouldCommit = null) {
+  const parent = path.dirname(filePath);
+  await fs.promises.mkdir(parent, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  await fs.promises.writeFile(tmpPath, rawText, 'utf8');
+  if (typeof shouldCommit === 'function' && !shouldCommit()) {
+    try { await fs.promises.unlink(tmpPath); } catch {}
+    return false;
+  }
+  try {
+    await fs.promises.rename(tmpPath, filePath);
+  } catch (err) {
+    if (typeof shouldCommit === 'function' && !shouldCommit()) {
+      try { await fs.promises.unlink(tmpPath); } catch {}
+      return false;
+    }
+    try {
+      await fs.promises.copyFile(tmpPath, filePath);
+      await fs.promises.unlink(tmpPath);
+    } catch {
+      try { await fs.promises.unlink(tmpPath); } catch {}
+      throw err;
+    }
+  }
+  return true;
 }
 
 function extractMeta(conv) {
@@ -254,6 +282,10 @@ class StorageManager {
     this._saveTimer = null;
     this._explicitSettingKeys = new Set();
     this._deletedConvIds = new Set();
+    this._pendingConvWrites = new Map();
+    this._activeConvWrites = new Map();
+    this._drainingConvIds = new Set();
+    this._convWriteSeq = new Map();
     this.state = this._loadAndMigrate();
   }
 
@@ -427,7 +459,103 @@ class StorageManager {
     return this.state.conversationMeta;
   }
 
+  _nextConvSeq(id) {
+    const next = (this._convWriteSeq.get(id) || 0) + 1;
+    this._convWriteSeq.set(id, next);
+    return next;
+  }
+
+  _startConvDrain(id) {
+    if (this._drainingConvIds.has(id)) return;
+    this._drainingConvIds.add(id);
+
+    const drain = async () => {
+      let current = null;
+      try {
+        while (this._pendingConvWrites.has(id)) {
+          if (this._deletedConvIds.has(id)) {
+            this._pendingConvWrites.delete(id);
+            break;
+          }
+          const next = this._pendingConvWrites.get(id);
+          this._pendingConvWrites.delete(id);
+          current = next;
+          this._activeConvWrites.set(id, next);
+          const shouldCommit = () =>
+            !this._deletedConvIds.has(id) &&
+            this._convWriteSeq.get(id) === next.seq;
+          try {
+            await atomicWriteRawAsync(next.filePath, next.jsonStr, shouldCommit);
+          } catch (err) {
+            console.error(`Failed async conversation write (${id}):`, err);
+          }
+          if (this._deletedConvIds.has(id)) {
+            try {
+              if (fs.existsSync(next.filePath)) fs.unlinkSync(next.filePath);
+            } catch {}
+            this._pendingConvWrites.delete(id);
+            break;
+          }
+        }
+      } finally {
+        if (current && this._activeConvWrites.get(id) === current) {
+          this._activeConvWrites.delete(id);
+        }
+        this._drainingConvIds.delete(id);
+        if (this._pendingConvWrites.has(id) && !this._deletedConvIds.has(id)) {
+          this._startConvDrain(id);
+        }
+      }
+    };
+
+    drain();
+  }
+
+  _enqueueAsyncConvWrite(id, filePath, jsonStr) {
+    const entry = {
+      filePath,
+      jsonStr,
+      seq: this._nextConvSeq(id),
+      queuedAt: Date.now(),
+      byteLen: Buffer.byteLength(jsonStr, 'utf8')
+    };
+    this._pendingConvWrites.set(id, entry);
+    this._startConvDrain(id);
+  }
+
+  flushPendingWritesSync() {
+    const ids = new Set([
+      ...this._pendingConvWrites.keys(),
+      ...this._activeConvWrites.keys()
+    ]);
+    for (const id of ids) {
+      const entry = this._pendingConvWrites.get(id) || this._activeConvWrites.get(id);
+      this._pendingConvWrites.delete(id);
+      this._activeConvWrites.delete(id);
+      if (!entry || this._deletedConvIds.has(id)) continue;
+      this._nextConvSeq(id);
+      try {
+        const parent = path.dirname(entry.filePath);
+        if (!fs.existsSync(parent)) fs.mkdirSync(parent, { recursive: true });
+        const tmpPath = `${entry.filePath}.${process.pid}.${Date.now()}.flush.tmp`;
+        fs.writeFileSync(tmpPath, entry.jsonStr, 'utf8');
+        try {
+          fs.renameSync(tmpPath, entry.filePath);
+        } catch {
+          fs.copyFileSync(tmpPath, entry.filePath);
+          try { fs.unlinkSync(tmpPath); } catch {}
+        }
+      } catch (err) {
+        console.error(`Failed sync flush for conversation (${id}):`, err);
+      }
+    }
+  }
+
   getConversationFileStat(id) {
+    const mem = this._pendingConvWrites.get(id) || this._activeConvWrites.get(id);
+    if (mem && !this._deletedConvIds.has(id)) {
+      return { exists: true, mtimeMs: mem.queuedAt, size: mem.byteLen };
+    }
     const filePath = this._convFilePath(id);
     try {
       const st = fs.statSync(filePath);
@@ -438,6 +566,18 @@ class StorageManager {
   }
 
   loadConversationFile(id) {
+    const mem = this._pendingConvWrites.get(id) || this._activeConvWrites.get(id);
+    if (mem && !this._deletedConvIds.has(id)) {
+      try {
+        const parsed = JSON.parse(mem.jsonStr);
+        if (parsed && Array.isArray(parsed.messages)) {
+          for (let i = 0; i < parsed.messages.length; i++) {
+            hydrateStoredMessage(parsed.messages[i]);
+          }
+        }
+        return parsed;
+      } catch {}
+    }
     const filePath = this._convFilePath(id);
     if (!fs.existsSync(filePath)) return null;
     try {
@@ -453,11 +593,46 @@ class StorageManager {
     }
   }
 
-  saveConversation(conv) {
+  async loadConversationFileAsync(id) {
+    const mem = this._pendingConvWrites.get(id) || this._activeConvWrites.get(id);
+    if (mem && !this._deletedConvIds.has(id)) {
+      try {
+        const parsed = JSON.parse(mem.jsonStr);
+        if (parsed && Array.isArray(parsed.messages)) {
+          for (let i = 0; i < parsed.messages.length; i++) {
+            hydrateStoredMessage(parsed.messages[i]);
+          }
+        }
+        return parsed;
+      } catch {}
+    }
+    const filePath = this._convFilePath(id);
+    try {
+      const raw = await fs.promises.readFile(filePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.messages)) {
+        for (let i = 0; i < parsed.messages.length; i++) {
+          hydrateStoredMessage(parsed.messages[i]);
+        }
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  saveConversation(conv, opts = {}) {
     if (!conv || !conv.id) return null;
+    this._deletedConvIds.delete(conv.id);
     const prevMeta = this.state.conversationMeta[conv.id] || {};
+    const skipPrefix = Math.max(0, Number(opts?.preSanitizedPrefixCount) || 0);
     const sanitizedMessages = Array.isArray(conv.messages)
-      ? conv.messages.map(sanitizeStoredMessage)
+      ? skipPrefix > 0 && skipPrefix <= conv.messages.length
+        ? [
+            ...conv.messages.slice(0, skipPrefix),
+            ...conv.messages.slice(skipPrefix).map(sanitizeStoredMessage)
+          ]
+        : conv.messages.map(sanitizeStoredMessage)
       : conv.messages;
     const merged = {
       ...prevMeta,
@@ -468,7 +643,15 @@ class StorageManager {
     };
     this.state.conversationMeta[conv.id] = extractMeta(merged);
     if (Array.isArray(merged.messages)) {
-      atomicWriteJson(this._convFilePath(conv.id), merged, { compact: true });
+      const filePath = this._convFilePath(conv.id);
+      if (opts && opts.sync) {
+        this._pendingConvWrites.delete(conv.id);
+        this._activeConvWrites.delete(conv.id);
+        this._nextConvSeq(conv.id);
+        atomicWriteJson(filePath, merged, { compact: true });
+      } else {
+        this._enqueueAsyncConvWrite(conv.id, filePath, JSON.stringify(merged));
+      }
     }
     this.scheduleSaveState(120);
     return merged;
@@ -541,8 +724,11 @@ class StorageManager {
 
   _removeConversationRecord(id) {
     if (!id) return [];
-    this._deletedConvIds.add(id);
     const existingConv = this.loadConversationFile(id);
+    this._deletedConvIds.add(id);
+    this._pendingConvWrites.delete(id);
+    this._activeConvWrites.delete(id);
+    this._nextConvSeq(id);
     const attachmentPaths = collectAttachmentPathsFromConv(existingConv);
     const meta = this.state.conversationMeta[id];
     if (meta) {
@@ -775,6 +961,149 @@ class StorageManager {
       size: buffer.length,
       isImage
     };
+  }
+
+  async _scanDirStatsAsync(dirPath, maxDepth = 4) {
+    let count = 0;
+    let bytes = 0;
+    const walk = async (cur, depth) => {
+      let entries;
+      try {
+        entries = await fs.promises.readdir(cur, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        const full = path.join(cur, ent.name);
+        if (ent.isDirectory()) {
+          if (depth < maxDepth) await walk(full, depth + 1);
+        } else if (ent.isFile()) {
+          try {
+            const st = await fs.promises.stat(full);
+            count++;
+            bytes += st.size || 0;
+          } catch {}
+        }
+      }
+    };
+    if (dirPath) await walk(dirPath, 0);
+    return { count, bytes };
+  }
+
+  async _findOrphanManagedAttachmentsAsync(opts = {}) {
+    const minAgeMs = typeof opts.minAgeMs === 'number' ? Math.max(0, opts.minAgeMs) : 10 * 60 * 1000;
+    const cutoff = Date.now() - minAgeMs;
+    const extraProtected = new Set(
+      (Array.isArray(opts.extraReferencedNames) ? opts.extraReferencedNames : [])
+        .map((n) => path.basename(String(n || '').trim()))
+        .filter(Boolean)
+    );
+
+    const candidates = [];
+    for (const dir of [this.imagesDir, this.uploadsDir]) {
+      let entries;
+      try {
+        entries = await fs.promises.readdir(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const ent of entries) {
+        if (!ent.isFile()) continue;
+        const fullPath = path.join(dir, ent.name);
+        try {
+          const st = await fs.promises.stat(fullPath);
+          if (st.mtimeMs > cutoff) continue; // Keep recent files (e.g. unsent draft screenshots)
+          if (extraProtected.has(ent.name)) continue;
+          candidates.push({ fullPath, baseName: ent.name, size: st.size || 0 });
+        } catch {}
+      }
+    }
+    if (candidates.length === 0) return [];
+
+    const referenced = new Set();
+    const scanText = (rawText) => {
+      if (!rawText) return;
+      for (const item of candidates) {
+        if (referenced.has(item.baseName)) continue;
+        if (rawText.includes(item.baseName)) referenced.add(item.baseName);
+      }
+    };
+
+    for (const map of [this._pendingConvWrites, this._activeConvWrites]) {
+      for (const entry of map.values()) {
+        if (entry?.jsonStr) scanText(entry.jsonStr);
+      }
+    }
+
+    for (const jsonDir of [this.convsDir, this.sideChatsDir]) {
+      if (referenced.size === candidates.length) break;
+      let files;
+      try {
+        files = await fs.promises.readdir(jsonDir);
+      } catch {
+        continue;
+      }
+      for (const fileName of files) {
+        if (!fileName.endsWith('.json')) continue;
+        if (referenced.size === candidates.length) break;
+        try {
+          const rawText = await fs.promises.readFile(path.join(jsonDir, fileName), 'utf8');
+          scanText(rawText);
+        } catch {}
+      }
+    }
+
+    return candidates.filter((item) => !referenced.has(item.baseName));
+  }
+
+  async getStorageStats(opts = {}) {
+    const [convs, images, uploads, sideChats, brain, orphans] = await Promise.all([
+      this._scanDirStatsAsync(this.convsDir, 2),
+      this._scanDirStatsAsync(this.imagesDir, 2),
+      this._scanDirStatsAsync(this.uploadsDir, 2),
+      this._scanDirStatsAsync(this.sideChatsDir, 2),
+      opts.brainDir ? this._scanDirStatsAsync(opts.brainDir, 4) : Promise.resolve({ count: 0, bytes: 0 }),
+      this._findOrphanManagedAttachmentsAsync(opts)
+    ]);
+    let stateBytes = 0;
+    try {
+      stateBytes = (await fs.promises.stat(this.stateFile)).size || 0;
+    } catch {}
+    const dirs = [
+      { key: 'conversations', label: '对话记录', path: this.convsDir, count: convs.count, bytes: convs.bytes },
+      { key: 'images', label: '粘贴截图', path: this.imagesDir, count: images.count, bytes: images.bytes },
+      { key: 'uploads', label: '上传文件', path: this.uploadsDir, count: uploads.count, bytes: uploads.bytes },
+      { key: 'sideChats', label: '侧边聊天', path: this.sideChatsDir, count: sideChats.count, bytes: sideChats.bytes }
+    ];
+    const totalDesktopBytes = convs.bytes + images.bytes + uploads.bytes + sideChats.bytes + stateBytes;
+    const orphanBytes = orphans.reduce((acc, it) => acc + (it.size || 0), 0);
+    return {
+      ok: true,
+      dataDir: this.dataDir,
+      brainDir: opts.brainDir || '',
+      dirs,
+      totalDesktopBytes,
+      brainStats: brain,
+      orphanCount: orphans.length,
+      orphanBytes
+    };
+  }
+
+  async cleanupOrphanManagedAttachments(opts = {}) {
+    const orphans = await this._findOrphanManagedAttachmentsAsync(opts);
+    let removedCount = 0;
+    let freedBytes = 0;
+    for (const item of orphans) {
+      if (!isPathInsideDir(item.fullPath, this.imagesDir) && !isPathInsideDir(item.fullPath, this.uploadsDir)) {
+        continue;
+      }
+      try {
+        await fs.promises.unlink(item.fullPath);
+        removedCount++;
+        freedBytes += item.size || 0;
+      } catch {}
+    }
+    return { ok: true, removedCount, freedBytes };
   }
 }
 

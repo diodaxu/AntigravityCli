@@ -10,7 +10,26 @@
     AG.$('hljs-theme-light').disabled = !isLight;
     AG.els.iconSun.style.display = isLight ? 'none' : 'block';
     AG.els.iconMoon.style.display = isLight ? 'block' : 'none';
+    AG.rerenderAllMermaidForTheme?.();
   }
+
+  let zoomSaveTimer = null;
+  AG.applyUiZoom = function applyUiZoom(factor, opts = {}) {
+    const rounded = Math.round(Math.max(0.8, Math.min(1.4, Number(factor) || 1)) * 20) / 20;
+    const applied = typeof AG.api?.setZoomFactor === 'function' ? AG.api.setZoomFactor(rounded) : rounded;
+    if (AG.state.settings) AG.state.settings.uiZoom = applied;
+    if (opts.toast !== false) {
+      AG.showToast(`界面缩放：${Math.round(applied * 100)}%`);
+    }
+    if (opts.persist !== false && typeof AG.api?.saveSettings === 'function') {
+      if (zoomSaveTimer) clearTimeout(zoomSaveTimer);
+      zoomSaveTimer = setTimeout(() => {
+        zoomSaveTimer = null;
+        AG.api.saveSettings({ uiZoom: applied }).catch(() => {});
+      }, 300);
+    }
+    return applied;
+  };
 
   function applyWindowMaxState(maximized) {
     AG.els.iconWinMax.style.display = maximized ? 'none' : 'block';
@@ -137,9 +156,45 @@
     return txt;
   }
 
-  AG.createNewChat = function createNewChat() {
+  const LAST_CONV_KEY = 'ag_desktop_last_conv_v1';
+
+  function saveLastActiveConvId(id) {
+    try {
+      if (id) localStorage.setItem(LAST_CONV_KEY, String(id));
+      else localStorage.removeItem(LAST_CONV_KEY);
+    } catch {}
+  }
+
+  function loadLastActiveConvId() {
+    try {
+      return String(localStorage.getItem(LAST_CONV_KEY) || '').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  function saveCurrentScrollPosition() {
+    if (AG.state.isRenderingAll) return;
+    const conv = AG.state.activeConv;
+    const vp = AG.els.messagesViewport;
+    if (!conv?.id || !vp || !Array.isArray(conv.messages) || conv.messages.length === 0) return;
+    const distFromBottom = vp.scrollHeight - vp.scrollTop - vp.clientHeight;
+    const winCount =
+      AG.state.renderedMsgWindow?.convId === conv.id ? AG.state.renderedMsgWindow.count : 0;
+    AG.state.scrollPositions.set(conv.id, {
+      atBottom: distFromBottom < 80,
+      scrollTop: vp.scrollTop,
+      windowCount: winCount,
+      msgCount: conv.messages.length
+    });
+  }
+
+  AG.createNewChat = function createNewChat(opts = {}) {
+    saveCurrentScrollPosition();
     AG.saveCurrentDraft();
     AG.closeFindBar();
+    AG.closeChatOutline?.();
+    if (!opts?.preserveLastConv) saveLastActiveConvId('');
     const initialOrch = Boolean(AG.state.settings.orchestrationMode);
     AG.state.orchestrationMode = initialOrch;
     AG.state.orchRenderSig = '';
@@ -188,23 +243,36 @@
     return conv;
   }
 
+  function prepareSingleMessageForSave(m) {
+    if (!m || typeof m !== 'object') return m;
+    if (m.role === 'assistant' && Array.isArray(m.blocks) && m.blocks.length > 0) {
+      const { tools, _stepUsage, _stderr, _lastHeaderSig, ...rest } = m;
+      return rest;
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(m, '_stepUsage') ||
+      Object.prototype.hasOwnProperty.call(m, '_stderr') ||
+      Object.prototype.hasOwnProperty.call(m, '_lastHeaderSig')
+    ) {
+      const { _stepUsage, _stderr, _lastHeaderSig, ...rest } = m;
+      return rest;
+    }
+    return m;
+  }
+
   function prepareConvForSave(conv) {
     if (!conv || !Array.isArray(conv.messages)) return conv;
+    const { _syncedMsgCount, _syncedLastMsgId, ...restConv } = conv;
     return {
-      ...conv,
-      messages: conv.messages.map((m) => {
-        if (!m || typeof m !== 'object') return m;
-        if (m.role === 'assistant' && Array.isArray(m.blocks) && m.blocks.length > 0) {
-          const { tools, _stepUsage, _stderr, _lastHeaderSig, ...rest } = m;
-          return rest;
-        }
-        if (Object.prototype.hasOwnProperty.call(m, '_stepUsage') || Object.prototype.hasOwnProperty.call(m, '_stderr') || Object.prototype.hasOwnProperty.call(m, '_lastHeaderSig')) {
-          const { _stepUsage, _stderr, _lastHeaderSig, ...rest } = m;
-          return rest;
-        }
-        return m;
-      })
+      ...restConv,
+      messages: conv.messages.map(prepareSingleMessageForSave)
     };
+  }
+
+  function markConvSyncedBaseline(conv) {
+    if (!conv || !Array.isArray(conv.messages)) return;
+    conv._syncedMsgCount = conv.messages.length;
+    conv._syncedLastMsgId = conv.messages.length > 0 ? conv.messages[conv.messages.length - 1]?.id || '' : '';
   }
 
   AG.openConversation = async function openConversation(id) {
@@ -212,20 +280,38 @@
     if (openingConvId === id) return;
     const myGen = ++openConvGen;
     openingConvId = id;
+    saveCurrentScrollPosition();
     AG.saveCurrentDraft();
     AG.closeFindBar();
+    AG.closeChatOutline?.();
+    AG.cancelPinScrollToBottom?.();
+    const wasUnread = AG.state.unreadConvIds.has(id);
     AG.state.unreadConvIds.delete(id);
 
     try {
       const runningCtx = AG.state.activeRuns.get(id);
       const conv = runningCtx ? runningCtx.conv : hydrateConvMessages(await AG.api.getConversation(id));
       if (!conv || myGen !== openConvGen) return;
+      if (!runningCtx) markConvSyncedBaseline(conv);
 
       AG.state.activeConv = conv;
+      saveLastActiveConvId(conv.id);
       AG.state.orchestrationData = null;
       AG.state.orchRenderSig = '';
       // Isolate orchestrationMode per conversation so historical normal chats never auto-wrap in /swarm
       AG.state.orchestrationMode = Boolean(conv.orchestrationMode);
+
+      const savedScroll = AG.state.scrollPositions.get(conv.id) || null;
+      const msgCount = Array.isArray(conv.messages) ? conv.messages.length : 0;
+      const shouldScrollBottom =
+        !savedScroll ||
+        savedScroll.atBottom ||
+        wasUnread ||
+        (savedScroll.msgCount && savedScroll.msgCount !== msgCount);
+      if (!shouldScrollBottom && savedScroll && savedScroll.windowCount > 0) {
+        AG.state.renderedMsgWindow = { convId: conv.id, count: savedScroll.windowCount };
+      }
+
       if (conv.cwd) {
         const skills = await AG.api.listSkills(conv.cwd);
         if (myGen !== openConvGen) return;
@@ -234,9 +320,15 @@
       AG.restoreDraft(conv.id);
       AG.updateComposerControls();
       AG.renderConversationList();
-      await AG.renderAllMessages(true);
+      await AG.renderAllMessages(shouldScrollBottom, { forceBottom: shouldScrollBottom });
       if (myGen !== openConvGen) return;
-      AG.scrollToBottom(false);
+      if (shouldScrollBottom) {
+        AG.pinScrollToBottom(() => myGen === openConvGen && AG.state.activeConv?.id === conv.id);
+      } else if (AG.els.messagesViewport) {
+        const vp = AG.els.messagesViewport;
+        vp.scrollTop = Math.max(0, Math.min(vp.scrollHeight - vp.clientHeight, savedScroll.scrollTop));
+        AG.updateScrollBottomButton();
+      }
       AG.refreshWorkspaceGitBadge();
       AG.refreshOrchestrationBadge();
       AG.onMainConversationChangedForSideChat?.();
@@ -249,7 +341,54 @@
   async function persistConversation(conv) {
     if (!conv) return;
     conv.updatedAt = Date.now();
-    await AG.api.saveConversation(prepareConvForSave(conv));
+    if (AG.state.activeConv?.id === conv.id && Array.isArray(conv.messages) && conv.messages.length > 0) {
+      saveLastActiveConvId(conv.id);
+    }
+    const msgs = Array.isArray(conv.messages) ? conv.messages : null;
+    let savedIncremental = false;
+    if (
+      msgs &&
+      msgs.length >= 10 &&
+      typeof AG.api.upsertConversationTail === 'function' &&
+      conv._syncedMsgCount > 0 &&
+      conv._syncedMsgCount <= msgs.length
+    ) {
+      // Include the previously-synced last message in case it was mutated (e.g. streaming -> done)
+      const baseCount = Math.max(0, conv._syncedMsgCount - 1);
+      const baseLastMsgId = baseCount > 0 ? msgs[baseCount - 1]?.id || '' : '';
+      const syncedLastOk =
+        !conv._syncedLastMsgId || msgs[conv._syncedMsgCount - 1]?.id === conv._syncedLastMsgId;
+      if (syncedLastOk && (baseCount === 0 || baseLastMsgId)) {
+        const tailMessages = msgs.slice(baseCount).map(prepareSingleMessageForSave);
+        if (tailMessages.length <= 6) {
+          try {
+            const res = await AG.api.upsertConversationTail({
+              id: conv.id,
+              expectedBaseCount: baseCount,
+              baseLastMsgId,
+              tailMessages,
+              updatedAt: conv.updatedAt,
+              meta: {
+                conversationId: conv.conversationId || null,
+                title: conv.title || '新对话',
+                source: conv.source || 'desktop',
+                model: conv.model || '',
+                cwd: conv.cwd || '',
+                addDirs: Array.isArray(conv.addDirs) ? conv.addDirs : [],
+                pinned: Boolean(conv.pinned),
+                orchestrationMode: Boolean(conv.orchestrationMode),
+                createdAt: conv.createdAt
+              }
+            });
+            if (res && res.ok) savedIncremental = true;
+          } catch {}
+        }
+      }
+    }
+    if (!savedIncremental) {
+      await AG.api.saveConversation(prepareConvForSave(conv));
+    }
+    markConvSyncedBaseline(conv);
     await AG.refreshConversationList();
   }
 
@@ -529,7 +668,9 @@
     }
     if (!Array.isArray(opts.attachments)) {
       AG.state.attachedFiles = [];
-      AG.state.drafts.delete(conv.id);
+      AG.deleteDraft(conv.id);
+      AG.state.drafts.delete('__new_chat__');
+      AG.persistDraftsNow?.();
       AG.renderAttachments();
     }
     AG.hideSlashMenu();
@@ -842,7 +983,8 @@
         if (!result?.cancelled) {
           AG.api.notify(
             `Antigravity · ${conv.title || '任务完成'}`,
-            msg.error ? `发生错误：${msg.error.slice(0, 80)}` : '回复已生成完毕，点击查看详情'
+            msg.error ? `发生错误：${msg.error.slice(0, 80)}` : '回复已生成完毕，点击查看详情',
+            conv.id
           );
         }
       });
@@ -1642,6 +1784,14 @@
       ) {
         AG.closeContextPopover();
       }
+      if (
+        AG.els.chatOutlinePopover &&
+        AG.els.chatOutlinePopover.style.display === 'flex' &&
+        !AG.els.chatOutlinePopover.contains(e.target) &&
+        !AG.els.btnChatOutline?.contains(e.target)
+      ) {
+        AG.closeChatOutline?.();
+      }
     });
 
     // Bottom-Left Quota Card & Popover events
@@ -1748,11 +1898,12 @@
         if (targetRow) {
           await AG.openConversation(targetRow.dataset.convId);
           const sq = targetRow.dataset.searchQuery;
+          const smIdx = targetRow.dataset.searchMsgIdx !== undefined ? Number(targetRow.dataset.searchMsgIdx) : -1;
           if (sq) {
-            AG.openFindBar();
+            AG.openFindBar({ skipInitialRun: true });
             if (AG.els.findInput) {
               AG.els.findInput.value = sq;
-              AG.runFindInChat(true);
+              AG.runFindInChat(true, { preferMsgIdx: Number.isInteger(smIdx) ? smIdx : -1 });
             }
           } else {
             AG.els.promptInput.focus();
@@ -1834,7 +1985,9 @@
         }
         AG.state.messageQueues.delete(id);
         AG.state.unreadConvIds.delete(id);
-        AG.state.drafts.delete(id);
+        AG.deleteDraft(id);
+        AG.state.scrollPositions.delete(id);
+        if (loadLastActiveConvId() === id) saveLastActiveConvId('');
       }
       syncLiveTicker();
       AG.syncOrchestrationPolling();
@@ -1893,7 +2046,9 @@
           AG.state.messageQueues.delete(id);
           await AG.api.deleteConversation(id);
           AG.state.unreadConvIds.delete(id);
-          AG.state.drafts.delete(id);
+          AG.deleteDraft(id);
+          AG.state.scrollPositions.delete(id);
+          if (loadLastActiveConvId() === id) saveLastActiveConvId('');
           if (AG.state.activeConv?.id === id) {
             AG.createNewChat();
           }
@@ -1914,10 +2069,11 @@
         }
         await AG.openConversation(row.dataset.convId);
         if (row.dataset.searchQuery) {
-          AG.openFindBar();
+          const smIdx = row.dataset.searchMsgIdx !== undefined ? Number(row.dataset.searchMsgIdx) : -1;
+          AG.openFindBar({ skipInitialRun: true });
           if (AG.els.findInput) {
             AG.els.findInput.value = row.dataset.searchQuery;
-            AG.runFindInChat(true);
+            AG.runFindInChat(true, { preferMsgIdx: Number.isInteger(smIdx) ? smIdx : -1 });
           }
         }
       }
@@ -1982,27 +2138,63 @@
       }
     });
 
+    // Chat Outline / Prompt Quick Jump Popover
+    AG.els.btnChatOutline?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      AG.toggleChatOutline?.();
+    });
+    AG.els.chatOutlinePopover?.addEventListener('click', async (e) => {
+      const edgeBtn = e.target.closest('[data-outline-edge]');
+      if (edgeBtn) {
+        const entries = AG.buildChatOutlineEntries?.(AG.state.activeConv) || [];
+        if (entries.length > 0) {
+          const target = edgeBtn.dataset.outlineEdge === 'top' ? entries[0] : entries[entries.length - 1];
+          await AG.jumpToMessageIndex?.(target.msgIdx);
+        }
+        return;
+      }
+      const item = e.target.closest('[data-outline-idx]');
+      if (item) {
+        await AG.jumpToMessageIndex?.(Number(item.dataset.outlineIdx));
+      }
+    });
+    AG.els.chatOutlinePopover?.addEventListener('input', (e) => {
+      if (e.target && e.target.id === 'co-filter-input') {
+        AG.renderChatOutline?.(e.target.value);
+      }
+    });
+    AG.els.chatOutlinePopover?.addEventListener('keydown', async (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        AG.closeChatOutline?.();
+      } else if (e.key === 'Enter' && e.target?.id === 'co-filter-input' && !e.isComposing) {
+        const first = AG.els.chatOutlinePopover.querySelector('[data-outline-idx]');
+        if (first) {
+          e.preventDefault();
+          await AG.jumpToMessageIndex?.(Number(first.dataset.outlineIdx));
+        }
+      }
+    });
+
     // In-chat Find bar
-    AG.els.btnFindInChat.addEventListener('click', AG.openFindBar);
+    AG.els.btnFindInChat.addEventListener('click', () => AG.openFindBar());
     AG.els.btnFindClose.addEventListener('click', AG.closeFindBar);
     AG.els.findInput.addEventListener('input', () => AG.runFindInChat(true));
     AG.els.findInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
-        AG.state.findState.current += e.shiftKey ? -1 : 1;
-        AG.highlightActiveFindMatch(true);
+        AG.navigateFindMatch(e.shiftKey ? -1 : 1);
       } else if (e.key === 'Escape') {
         e.preventDefault();
         AG.closeFindBar();
       }
     });
     AG.els.btnFindNext.addEventListener('click', () => {
-      AG.state.findState.current++;
-      AG.highlightActiveFindMatch(true);
+      AG.navigateFindMatch(1);
     });
     AG.els.btnFindPrev.addEventListener('click', () => {
-      AG.state.findState.current--;
-      AG.highlightActiveFindMatch(true);
+      AG.navigateFindMatch(-1);
     });
 
     AG.els.messagesViewport.addEventListener('scroll', AG.updateScrollBottomButton);
@@ -2418,6 +2610,11 @@
       AG.updateSlashMenu();
       AG.checkMentionTrigger();
       AG.updateContextMeter();
+      AG.saveCurrentDraft();
+    });
+    window.addEventListener('beforeunload', () => {
+      AG.saveCurrentDraft();
+      AG.persistDraftsNow?.();
     });
     AG.els.promptInput.addEventListener('click', () => {
       if (AG.els.mentionMenu.style.display === 'block') AG.checkMentionTrigger();
@@ -2683,6 +2880,7 @@
         AG.state.attachedFiles.splice(Number(removeBtn.dataset.removeAttach), 1);
         AG.renderAttachments();
         AG.updateContextMeter();
+        AG.saveCurrentDraft();
         return;
       }
       const previewEl = e.target.closest('[data-attach-preview]');
@@ -2734,6 +2932,15 @@
     AG.els.btnCancelSettings.addEventListener('click', AG.closeSettings);
     AG.els.btnSaveSettings.addEventListener('click', AG.saveSettingsFromModal);
     AG.els.btnOpenTemplates.addEventListener('click', AG.openTemplatesModal);
+    document.getElementById('btn-storage-refresh')?.addEventListener('click', () => {
+      AG.refreshSettingsStorageStats?.();
+    });
+    document.getElementById('btn-storage-open-dir')?.addEventListener('click', () => {
+      AG.openStorageDataDir?.();
+    });
+    document.getElementById('btn-storage-cleanup')?.addEventListener('click', () => {
+      AG.runStorageOrphanCleanup?.();
+    });
     AG.els.btnCreateDesktopShortcut?.addEventListener('click', async () => {
       const btn = AG.els.btnCreateDesktopShortcut;
       btn.disabled = true;
@@ -2794,7 +3001,20 @@
     AG.els.btnPreviewOpen.addEventListener('click', () => {
       if (AG.state.previewFilePath) AG.api.openFile(AG.state.previewFilePath);
     });
-    AG.els.previewBody.addEventListener('click', (e) => {
+    AG.els.previewBody.addEventListener('click', async (e) => {
+      const lbEl = e.target.closest('[data-lightbox-src]');
+      if (lbEl) {
+        e.stopPropagation();
+        AG.openLightbox(lbEl.dataset.lightboxSrc, lbEl.dataset.lightboxPath || '', lbEl.dataset.lightboxName || '图片预览');
+        return;
+      }
+      const revBtn = e.target.closest('[data-reveal-path]');
+      if (revBtn) {
+        e.stopPropagation();
+        const ok = await AG.api.showInFolder(revBtn.dataset.revealPath);
+        if (!ok) AG.showToast('文件不存在或已被移动', 'error');
+        return;
+      }
       const link = e.target.closest('a.md-link');
       if (link) {
         e.preventDefault();
@@ -2919,6 +3139,20 @@
       } else if (mod && e.shiftKey && e.key.toLowerCase() === 'l') {
         e.preventDefault();
         AG.setSideChatOpen?.(!AG.state.sideChatOpen);
+      } else if (mod && e.shiftKey && e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        AG.toggleChatOutline?.();
+      } else if (mod && (e.key === '=' || e.key === '+' || e.code === 'NumpadAdd')) {
+        e.preventDefault();
+        const cur = typeof AG.api?.getZoomFactor === 'function' ? AG.api.getZoomFactor() : (AG.state.settings?.uiZoom || 1);
+        AG.applyUiZoom(cur + 0.05);
+      } else if (mod && (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract')) {
+        e.preventDefault();
+        const cur = typeof AG.api?.getZoomFactor === 'function' ? AG.api.getZoomFactor() : (AG.state.settings?.uiZoom || 1);
+        AG.applyUiZoom(cur - 0.05);
+      } else if (mod && (e.key === '0' || e.code === 'Numpad0')) {
+        e.preventDefault();
+        AG.applyUiZoom(1);
       } else if (mod && e.key === ',') {
         e.preventDefault();
         AG.openSettings();
@@ -2956,6 +3190,8 @@
           AG.closeQuotaPopover();
         } else if (AG.els.workspacePopover.style.display === 'block') {
           AG.closeWorkspacePopover();
+        } else if (AG.els.chatOutlinePopover && AG.els.chatOutlinePopover.style.display === 'flex') {
+          AG.closeChatOutline?.();
         } else if (AG.state.findState.open) {
           AG.closeFindBar();
         } else if (
@@ -2985,6 +3221,12 @@
     });
 
     AG.api.onChatEvent(handleChatEvent);
+
+    if (typeof AG.api.onNotificationClick === 'function') {
+      AG.api.onNotificationClick(({ convId } = {}) => {
+        if (convId) AG.openConversation(convId);
+      });
+    }
 
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return;
@@ -3141,6 +3383,8 @@
             AG.state.activeRuns.delete(evt.convId);
             AG.state.messageQueues.delete(evt.convId);
             AG.state.unreadConvIds.delete(evt.convId);
+            AG.state.scrollPositions.delete(evt.convId);
+            if (loadLastActiveConvId() === evt.convId) saveLastActiveConvId('');
             syncLiveTicker();
             if (matchesActiveDesktopConv(evt.convId, evt.convId)) {
               AG.createNewChat();
@@ -3150,6 +3394,8 @@
               AG.state.activeRuns.delete(cid);
               AG.state.messageQueues.delete(cid);
               AG.state.unreadConvIds.delete(cid);
+              AG.state.scrollPositions.delete(cid);
+              if (loadLastActiveConvId() === cid) saveLastActiveConvId('');
             }
             syncLiveTicker();
             if (AG.state.activeConv && evt.ids.includes(AG.state.activeConv.id)) {
@@ -3230,7 +3476,11 @@
             ? `🏁 Swarm 全部 Workers 已完成（最新：@${evt.from}）`
             : `✅ Swarm Worker @${evt.from} 已汇报 [done]`;
           AG.showToast(msgTxt);
-          AG.api.notify(`Antigravity 编排 · ${evt.title || 'Swarm'}`, `${msgTxt}\n${evt.text || ''}`);
+          AG.api.notify(
+            `Antigravity 编排 · ${evt.title || 'Swarm'}`,
+            `${msgTxt}\n${evt.text || ''}`,
+            evt.convId || evt.swarmId || ''
+          );
         }
       });
     }
@@ -3254,6 +3504,9 @@
     AG.state.promptHistory = data.promptHistory || [];
 
     applyTheme(AG.state.settings.theme || 'dark');
+    if (AG.state.settings.uiZoom && AG.state.settings.uiZoom !== 1) {
+      AG.applyUiZoom(AG.state.settings.uiZoom, { persist: false, toast: false });
+    }
     applyWindowMaxState(Boolean(data.isMaximized));
     applySavedPanelWidths();
     AG.applySavedSideChatWidth?.();
@@ -3262,7 +3515,16 @@
     AG.updateSideChatControls?.();
     AG.els.cliStatus.title = `CLI 路径: ${data.agyPath}${data.agyVersion ? ` (v${data.agyVersion})` : ''}`;
 
-    AG.createNewChat();
+    const lastConvId = loadLastActiveConvId();
+    const targetMeta = lastConvId
+      ? AG.state.conversations.find((c) => c && (c.id === lastConvId || c.conversationId === lastConvId))
+      : null;
+    if (targetMeta) {
+      await AG.openConversation(targetMeta.id);
+      if (!AG.state.activeConv) AG.createNewChat({ preserveLastConv: true });
+    } else {
+      AG.createNewChat();
+    }
     if (data.mobileBridge) {
       AG.updateMobileTitlebarBadge(data.mobileBridge.running, data.mobileBridge.clientCount || 0);
     }

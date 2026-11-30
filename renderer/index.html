@@ -238,6 +238,12 @@
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
               <span>终端续聊</span>
             </button>
+            <div class="chat-outline-wrap">
+              <button class="icon-btn" id="btn-chat-outline" title="对话提问目录 · 快速跳转 (Ctrl+Shift+O)" aria-label="对话提问目录">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1.2" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1.2" fill="currentColor" stroke="none"/></svg>
+              </button>
+              <div class="chat-outline-popover" id="chat-outline-popover" style="display:none"></div>
+            </div>
             <button class="icon-btn" id="btn-find-in-chat" title="在当前对话中搜索 (Ctrl+F)" aria-label="在当前对话中搜索">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
             </button>
@@ -538,6 +544,18 @@
           </div>
         </div>
 
+        <div class="form-group">
+          <label>界面缩放比例 (Ctrl + / − / 0 随时微调)</label>
+          <select id="set-ui-zoom">
+            <option value="0.85">85%（紧凑）</option>
+            <option value="0.9">90%（偏小）</option>
+            <option value="1">100%（默认）</option>
+            <option value="1.1">110%（适中偏大）</option>
+            <option value="1.2">120%（大字）</option>
+            <option value="1.3">130%（超大字）</option>
+          </select>
+        </div>
+
         <div class="switch-list">
           <label class="switch-row">
             <div>
@@ -604,6 +622,23 @@
           <div class="popover-label-row">
             <label>自定义 Prompt 模板</label>
             <button type="button" class="popover-link-btn" id="btn-open-templates">管理模板库 →</button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <div class="popover-label-row">
+            <label>本地数据与空间占用</label>
+            <div class="storage-card-actions">
+              <button type="button" class="popover-link-btn" id="btn-storage-refresh">刷新</button>
+              <button type="button" class="popover-link-btn" id="btn-storage-open-dir">打开目录 →</button>
+            </div>
+          </div>
+          <div class="storage-health-card" id="set-storage-card">
+            <div class="storage-health-grid" id="set-storage-grid">正在统计本地空间…</div>
+            <div class="storage-health-foot">
+              <span class="storage-orphan-hint" id="set-storage-orphan-hint">检测无引用孤立附件中…</span>
+              <button type="button" class="btn-secondary compact-btn" id="btn-storage-cleanup" disabled>清理孤立附件</button>
+            </div>
           </div>
         </div>
 
@@ -676,6 +711,10 @@
       <div class="lightbox-toolbar">
         <span id="lightbox-caption">图片预览</span>
         <div class="lightbox-actions">
+          <button class="btn-secondary compact-btn" data-lb-zoom="out" title="缩小">−</button>
+          <span class="lightbox-zoom-pct" id="lightbox-zoom-pct">100%</span>
+          <button class="btn-secondary compact-btn" data-lb-zoom="in" title="放大">+</button>
+          <button class="btn-secondary compact-btn" data-lb-zoom="reset" title="重置缩放">重置</button>
           <button class="btn-secondary compact-btn" id="btn-lightbox-reveal">定位文件</button>
           <button class="icon-btn" id="btn-close-lightbox" title="关闭 (Esc)" aria-label="关闭图片预览">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -724,6 +763,8 @@
           <div class="shortcut-row"><span>收起 / 展开左侧边栏</span><kbd>Ctrl + B</kbd></div>
           <div class="shortcut-row"><span>打开 / 收起右侧工作台面板</span><kbd>Ctrl + J</kbd></div>
           <div class="shortcut-row"><span>打开 / 收起右侧伴随侧边聊天</span><kbd>Ctrl + Shift + L</kbd></div>
+          <div class="shortcut-row"><span>打开当前对话提问目录（快速跳转）</span><kbd>Ctrl + Shift + O</kbd></div>
+          <div class="shortcut-row"><span>放大 / 缩小 / 重置界面缩放</span><kbd>Ctrl + + / - / 0</kbd></div>
           <div class="shortcut-row"><span>打开设置</span><kbd>Ctrl + ,</kbd></div>
           <div class="shortcut-row"><span>打开快捷键说明</span><kbd>Ctrl + /</kbd></div>
           <div class="shortcut-row"><span>关闭弹窗 / 双击停止当前生成</span><kbd>Esc</kbd></div>

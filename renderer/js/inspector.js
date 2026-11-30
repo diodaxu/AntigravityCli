@@ -1468,6 +1468,7 @@
     if (res.isMarkdown && !startLine) {
       const html = await AG.getRenderedMarkdown(res.content);
       AG.els.previewBody.innerHTML = `<div class="markdown-body">${html}</div>`;
+      AG.renderMermaidInContainer?.(AG.els.previewBody);
     } else if (Array.isArray(res.highlightedLines)) {
       const rowsHtml = res.highlightedLines
         .map((lineHtml, idx) => {
@@ -1547,12 +1548,102 @@
     if (typeof AG.onModalClosed === 'function') AG.onModalClosed(AG.els.previewModal);
   };
 
-  // Image Lightbox
+  // Image Lightbox (with wheel zoom + drag pan)
+  let lbZoom = { scale: 1, tx: 0, ty: 0, bound: false };
+
+  function applyLightboxTransform() {
+    const img = AG.els.lightboxImg;
+    if (img) {
+      img.style.transform = `translate(${lbZoom.tx}px, ${lbZoom.ty}px) scale(${lbZoom.scale})`;
+    }
+    const pct = document.getElementById('lightbox-zoom-pct');
+    if (pct) pct.textContent = `${Math.round(lbZoom.scale * 100)}%`;
+  }
+
+  function resetLightboxTransform() {
+    lbZoom.scale = 1;
+    lbZoom.tx = 0;
+    lbZoom.ty = 0;
+    applyLightboxTransform();
+  }
+
+  function ensureLightboxZoomBindings() {
+    if (lbZoom.bound) return;
+    const modal = AG.els.lightboxModal;
+    const stage = modal?.querySelector('.lightbox-stage');
+    if (!modal || !stage) return;
+    lbZoom.bound = true;
+
+    const setScale = (next) => {
+      lbZoom.scale = Math.max(0.25, Math.min(5, next));
+      if (lbZoom.scale <= 1.01) {
+        lbZoom.tx = 0;
+        lbZoom.ty = 0;
+      }
+      applyLightboxTransform();
+    };
+
+    modal.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-lb-zoom]');
+      if (!btn) return;
+      e.stopPropagation();
+      const act = btn.dataset.lbZoom;
+      if (act === 'in') setScale(lbZoom.scale * 1.25);
+      else if (act === 'out') setScale(lbZoom.scale / 1.25);
+      else if (act === 'reset') resetLightboxTransform();
+    });
+
+    stage.addEventListener(
+      'wheel',
+      (e) => {
+        if (modal.style.display !== 'flex') return;
+        e.preventDefault();
+        setScale(lbZoom.scale * (e.deltaY < 0 ? 1.14 : 1 / 1.14));
+      },
+      { passive: false }
+    );
+
+    stage.addEventListener('dblclick', (e) => {
+      if (e.target !== AG.els.lightboxImg) return;
+      if (Math.abs(lbZoom.scale - 1) < 0.08) setScale(2);
+      else resetLightboxTransform();
+    });
+
+    let dragging = false;
+    let sx = 0;
+    let sy = 0;
+    let btx = 0;
+    let bty = 0;
+    stage.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || e.target !== AG.els.lightboxImg) return;
+      e.preventDefault();
+      dragging = true;
+      sx = e.clientX;
+      sy = e.clientY;
+      btx = lbZoom.tx;
+      bty = lbZoom.ty;
+      stage.classList.add('is-dragging');
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      lbZoom.tx = btx + (e.clientX - sx);
+      lbZoom.ty = bty + (e.clientY - sy);
+      applyLightboxTransform();
+    });
+    window.addEventListener('mouseup', () => {
+      if (!dragging) return;
+      dragging = false;
+      stage.classList.remove('is-dragging');
+    });
+  }
+
   AG.openLightbox = function openLightbox(src, filePath, caption) {
+    ensureLightboxZoomBindings();
     AG.state.lightboxFilePath = filePath || '';
     AG.els.lightboxImg.src = src;
     AG.els.lightboxCaption.textContent = caption || '图片预览';
     AG.els.btnLightboxReveal.style.display = filePath ? 'inline-flex' : 'none';
+    resetLightboxTransform();
     AG.els.lightboxModal.style.display = 'flex';
     if (typeof AG.onModalOpened === 'function') AG.onModalOpened(AG.els.lightboxModal);
   };
@@ -1561,6 +1652,7 @@
     AG.els.lightboxModal.style.display = 'none';
     AG.els.lightboxImg.src = '';
     AG.state.lightboxFilePath = '';
+    resetLightboxTransform();
     if (typeof AG.onModalClosed === 'function') AG.onModalClosed(AG.els.lightboxModal);
   };
 

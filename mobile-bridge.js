@@ -28,6 +28,7 @@ const {
   searchWorkspaceFiles,
   listWorkspaceDirectory,
   searchConversationsFullText,
+  searchConversationsFullTextAsync,
   scanCliConversations,
   loadCliTranscript,
   getOrchestrationState,
@@ -45,6 +46,7 @@ const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_WS_PAYLOAD = 2 * 1024 * 1024;
 const WS_BACKPRESSURE_LIMIT = 512 * 1024;
 const MOBILE_WEB_DIR = path.join(__dirname, 'mobile-web');
+const MERMAID_DIST_PATH = path.join(__dirname, 'node_modules', 'mermaid', 'dist', 'mermaid.min.js');
 const APK_PATH = path.join(__dirname, 'dist', 'AntigravityMobile.apk');
 const ANDROID_MANIFEST_PATH = path.join(__dirname, 'android-app', 'AndroidManifest.xml');
 const OTA_WEB_FILES = ['index.html', 'mobile.css', 'mobile.js', 'manifest.json', 'icon.svg'];
@@ -2374,6 +2376,41 @@ class MobileBridgeServer {
       });
     }
 
+    if (req.method === 'GET' && pathname === '/vendor/mermaid.min.js') {
+      if (!fs.existsSync(MERMAID_DIST_PATH)) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('mermaid.min.js not installed');
+        return;
+      }
+      try {
+        const rawBuf = await fs.promises.readFile(MERMAID_DIST_PATH);
+        const acceptEnc = String(req.headers['accept-encoding'] || '');
+        const headers = {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'public, max-age=604800',
+          'Vary': 'Accept-Encoding'
+        };
+        if (acceptEnc.includes('gzip')) {
+          zlib.gzip(rawBuf, { level: 6 }, (err, gz) => {
+            if (err || !gz) {
+              res.writeHead(200, { ...headers, 'Content-Length': rawBuf.length });
+              res.end(rawBuf);
+              return;
+            }
+            res.writeHead(200, { ...headers, 'Content-Encoding': 'gzip', 'Content-Length': gz.length });
+            res.end(gz);
+          });
+        } else {
+          res.writeHead(200, { ...headers, 'Content-Length': rawBuf.length });
+          res.end(rawBuf);
+        }
+      } catch {
+        res.writeHead(500);
+        res.end('Failed to load mermaid');
+      }
+      return;
+    }
+
     if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html' || pathname === '/mobile.css' || pathname === '/mobile.js' || pathname === '/manifest.json' || pathname === '/icon.svg')) {
       const rel = pathname === '/' ? 'index.html' : pathname.slice(1);
       const safePath = path.join(MOBILE_WEB_DIR, rel);
@@ -2567,7 +2604,15 @@ class MobileBridgeServer {
     if (req.method === 'GET' && pathname === '/api/conversations/search') {
       const q = String(urlObj.searchParams.get('q') || '').trim();
       const limit = Math.max(1, Math.min(50, Number(urlObj.searchParams.get('limit')) || 30));
-      const results = q ? searchConversationsFullText(this.buildConversationList(), (id) => this.getConversationFull(id), q, limit) : [];
+      const getStatFn = (id) => (typeof this.storage?.getConversationFileStat === 'function' ? this.storage.getConversationFileStat(id) : null);
+      const getFullAsync = async (id) => {
+        if (typeof this.storage?.loadConversationFileAsync === 'function') {
+          const saved = await this.storage.loadConversationFileAsync(id);
+          if (saved && Array.isArray(saved.messages) && saved.messages.length > 0) return saved;
+        }
+        return this.getConversationFull(id);
+      };
+      const results = q ? await searchConversationsFullTextAsync(this.buildConversationList(), getFullAsync, q, limit, getStatFn) : [];
       return this._sendJson(res, 200, { ok: true, query: q, results });
     }
 
@@ -2609,12 +2654,12 @@ class MobileBridgeServer {
         if (live) {
           if (live.origin === 'desktop') {
             conv = this.getConversationFull(live.convId) || live.conv;
-            const msgs = Array.isArray(conv.messages) ? conv.messages.map(sanitizeMsgForWire) : [];
+            const msgs = Array.isArray(conv.messages) ? conv.messages.slice() : [];
             const snap = sanitizeMsgForWire(live.msg);
-            const existingIdx = msgs.findIndex((m) => m.id === snap.id);
+            const existingIdx = msgs.findIndex((m) => m && m.id === snap.id);
             if (existingIdx >= 0) {
               msgs[existingIdx] = snap;
-            } else if (msgs.length > 0 && msgs[msgs.length - 1].role === 'assistant' && msgs[msgs.length - 1].streaming) {
+            } else if (msgs.length > 0 && msgs[msgs.length - 1]?.role === 'assistant' && msgs[msgs.length - 1]?.streaming) {
               // Replace Desktop's saved streaming placeholder with live bridge snapshot (avoid duplicate bubble)
               msgs[msgs.length - 1] = snap;
             } else {
@@ -2622,25 +2667,119 @@ class MobileBridgeServer {
             }
             conv = { ...conv, messages: msgs };
           } else {
-            conv = { ...live.conv, messages: (live.conv.messages || []).map(sanitizeMsgForWire) };
+            conv = { ...live.conv, messages: Array.isArray(live.conv.messages) ? live.conv.messages.slice() : [] };
           }
         } else {
           conv = this.getConversationFull(id);
-          if (conv && Array.isArray(conv.messages)) {
-            // Clear any stale streaming flags left from an interrupted/restarted process
-            conv = {
-              ...conv,
-              messages: conv.messages.map((m) => (m && m.streaming ? { ...sanitizeMsgForWire(m), streaming: false, statusText: '' } : sanitizeMsgForWire(m)))
-            };
+        }
+
+        const rawMsgs = Array.isArray(conv?.messages) ? conv.messages : [];
+        const totalMessages = rawMsgs.length;
+
+        // Compute conversation-wide token/context summary + lightweight prompt outline once
+        let latestContext = 0;
+        let compacted = false;
+        let totalIn = 0;
+        let totalOut = 0;
+        let totalCache = 0;
+        const outline = [];
+        let turnNum = 0;
+        for (let i = 0; i < rawMsgs.length; i++) {
+          const m = rawMsgs[i];
+          if (!m) continue;
+          if (m.role === 'user') {
+            turnNum++;
+            const rawTxt = String(m.rawText ?? m.displayText ?? m.text ?? '')
+              .replace(/^\[编排[^\]]*\]\s*/, '')
+              .replace(/\s+/g, ' ')
+              .trim();
+            const attFallback = Array.isArray(m.attachments) && m.attachments.length > 0
+              ? `[附件: ${m.attachments[0].name || m.attachments.length + ' 项'}]`
+              : '（空消息）';
+            const preview = rawTxt || attFallback;
+            outline.push({
+              msgIdx: i,
+              turnNum,
+              preview: preview.length > 68 ? `${preview.slice(0, 68)}…` : preview,
+              timestamp: m.timestamp || 0
+            });
+            continue;
+          }
+          if (m.role !== 'assistant') continue;
+          if (m.usage) {
+            totalIn += m.usage.input_tokens || 0;
+            totalOut += m.usage.output_tokens || 0;
+            totalCache += m.usage.cache_read_tokens || 0;
+          }
+          if (typeof m.contextTokens === 'number' && m.contextTokens > 0) {
+            latestContext = m.contextTokens;
+            compacted = Boolean(m.contextCompacted);
+          } else if (m.usage) {
+            const est = (m.usage.cache_read_tokens || 0) > 0
+              ? Math.max(m.usage.cache_read_tokens || 0, m.usage.input_tokens || 0) + (m.usage.output_tokens || 0)
+              : (m.usage.input_tokens || 0) + (m.usage.output_tokens || 0);
+            if (est > 0) {
+              latestContext = est;
+              compacted = false;
+            }
           }
         }
+
+        const rawLimitParam = urlObj.searchParams.get('limit');
+        const rawBeforeParam = urlObj.searchParams.get('before');
+        const parsedLimit = rawLimitParam !== null ? Number(rawLimitParam) : NaN;
+        let startIndex = 0;
+        let endIndex = totalMessages;
+        if (Number.isInteger(parsedLimit) && parsedLimit > 0) {
+          const clampedLimit = Math.max(1, Math.min(200, parsedLimit));
+          const parsedBefore = rawBeforeParam !== null ? Number(rawBeforeParam) : NaN;
+          if (Number.isInteger(parsedBefore) && parsedBefore >= 0) {
+            endIndex = Math.min(totalMessages, parsedBefore);
+          }
+          startIndex = Math.max(0, endIndex - clampedLimit);
+        }
+
+        const clearStale = !live;
+        const wireMsgs = rawMsgs.slice(startIndex, endIndex).map((m) => {
+          const base = sanitizeMsgForWire(m);
+          if (!base) return base;
+          if (clearStale && base.streaming) {
+            base.streaming = false;
+            base.statusText = '';
+          }
+          // Deduplicate redundant msg.tools when msg.blocks already carries all tool entries
+          if (base.role === 'assistant' && Array.isArray(base.blocks) && base.blocks.length > 0 && Array.isArray(base.tools)) {
+            delete base.tools;
+          }
+          return base;
+        });
+
+        const wireConv = conv
+          ? {
+              ...conv,
+              messages: wireMsgs,
+              totalMessages,
+              _serverContextSummary: { latestContext, compacted, totalIn, totalOut, totalCache }
+            }
+          : conv;
+
         const queueKey = live?.convId || id;
-        return this._sendJson(res, 200, {
+        const payload = {
           ok: true,
-          conversation: conv,
+          conversation: wireConv,
+          pagination: {
+            totalMessages,
+            startIndex,
+            endIndex,
+            hasMore: startIndex > 0
+          },
           isRunning: Boolean(live),
           queue: this.queues.get(queueKey) || []
-        });
+        };
+        if (rawBeforeParam === null) {
+          payload.outline = outline;
+        }
+        return this._sendJson(res, 200, payload);
       }
       if (req.method === 'PATCH') {
         const patch = await this._readJsonBody(req);

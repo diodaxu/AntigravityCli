@@ -1,6 +1,18 @@
-const { contextBridge, ipcRenderer, webUtils } = require('electron');
+const { contextBridge, ipcRenderer, webUtils, webFrame } = require('electron');
 
 contextBridge.exposeInMainWorld('antigravityAPI', {
+  setZoomFactor: (factor) => {
+    const clamped = Math.max(0.8, Math.min(1.4, Number(factor) || 1));
+    webFrame.setZoomFactor(clamped);
+    return clamped;
+  },
+  getZoomFactor: () => {
+    try {
+      return webFrame.getZoomFactor();
+    } catch {
+      return 1;
+    }
+  },
   getFilePath: (file) => {
     try {
       return webUtils.getPathForFile(file);
@@ -87,6 +99,7 @@ contextBridge.exposeInMainWorld('antigravityAPI', {
   searchConversations: (query) => ipcRenderer.invoke('conversations:search', query),
   getConversation: (id) => ipcRenderer.invoke('conversations:get', id),
   saveConversation: (conv) => ipcRenderer.invoke('conversations:save', conv),
+  upsertConversationTail: (payload) => ipcRenderer.invoke('conversations:upsert-tail', payload),
   updateConversationMeta: (id, patch) => ipcRenderer.invoke('conversations:update-meta', { id, patch }),
   deleteConversation: (id) => ipcRenderer.invoke('conversations:delete', id),
   batchDeleteConversations: (ids) => ipcRenderer.invoke('conversations:batch-delete', ids),
@@ -122,7 +135,14 @@ contextBridge.exposeInMainWorld('antigravityAPI', {
   openFile: (filePath) => ipcRenderer.invoke('shell:open-file', filePath),
   createDesktopShortcut: () => ipcRenderer.invoke('app:create-desktop-shortcut'),
   getDesktopShortcutStatus: () => ipcRenderer.invoke('app:get-desktop-shortcut-status'),
-  notify: (title, body) => ipcRenderer.invoke('app:notify', { title, body }),
+  getStorageStats: (opts) => ipcRenderer.invoke('storage:get-stats', opts || {}),
+  cleanupOrphanAttachments: (opts) => ipcRenderer.invoke('storage:cleanup-orphans', opts || {}),
+  notify: (title, body, convId) => ipcRenderer.invoke('app:notify', { title, body, convId }),
+  onNotificationClick: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('notify:click', listener);
+    return () => ipcRenderer.removeListener('notify:click', listener);
+  },
 
   // Mobile Remote Bridge
   getMobileStatus: (preferredBaseUrl) => ipcRenderer.invoke('mobile:status', preferredBaseUrl),
@@ -139,5 +159,6 @@ contextBridge.exposeInMainWorld('antigravityAPI', {
   },
 
   // Markdown rendering (local offline marked + highlight.js + GFM Alerts + XSS sanitized)
-  renderMarkdown: (text) => ipcRenderer.invoke('markdown:render', text)
+  renderMarkdown: (text) => ipcRenderer.invoke('markdown:render', text),
+  renderMarkdownBatch: (texts) => ipcRenderer.invoke('markdown:render-batch', texts)
 });

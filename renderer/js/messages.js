@@ -6,14 +6,92 @@
     return vp.scrollHeight - vp.scrollTop - vp.clientHeight < threshold;
   }
 
+  let activePinCleanup = null;
+
+  AG.cancelPinScrollToBottom = function cancelPinScrollToBottom() {
+    if (typeof activePinCleanup === 'function') {
+      activePinCleanup();
+      activePinCleanup = null;
+    }
+  };
+
   AG.scrollToBottom = function scrollToBottom(smooth = false) {
     const vp = AG.els.messagesViewport;
+    if (!vp) return;
     if (smooth) {
       vp.scrollTo({ top: vp.scrollHeight, behavior: 'smooth' });
     } else {
       vp.scrollTop = vp.scrollHeight;
     }
     AG.updateScrollBottomButton();
+  };
+
+  // Keep viewport pinned to the true bottom across post-mount layout frames & async image decodes,
+  // cancelling immediately as soon as the user interacts or switches conversations.
+  AG.pinScrollToBottom = function pinScrollToBottom(guardFn) {
+    AG.cancelPinScrollToBottom();
+    const vp = AG.els.messagesViewport;
+    const inner = AG.els.messagesInner;
+    if (!vp) return;
+    let active = true;
+    const imgHandlers = [];
+    let raf1 = 0;
+    let raf2 = 0;
+    let timer = null;
+
+    const cleanup = () => {
+      if (!active) return;
+      active = false;
+      if (raf1) cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      if (timer) clearTimeout(timer);
+      vp.removeEventListener('wheel', cleanup);
+      vp.removeEventListener('pointerdown', cleanup);
+      vp.removeEventListener('touchstart', cleanup);
+      for (const [img, fn] of imgHandlers) {
+        img.removeEventListener('load', fn);
+        img.removeEventListener('error', fn);
+      }
+      if (activePinCleanup === cleanup) activePinCleanup = null;
+    };
+    activePinCleanup = cleanup;
+
+    const apply = () => {
+      if (!active) return;
+      if (typeof guardFn === 'function' && !guardFn()) {
+        cleanup();
+        return;
+      }
+      vp.scrollTop = vp.scrollHeight;
+      AG.updateScrollBottomButton();
+    };
+
+    vp.addEventListener('wheel', cleanup, { passive: true });
+    vp.addEventListener('pointerdown', cleanup, { passive: true });
+    vp.addEventListener('touchstart', cleanup, { passive: true });
+
+    apply();
+    raf1 = requestAnimationFrame(() => {
+      raf1 = 0;
+      apply();
+      raf2 = requestAnimationFrame(() => {
+        raf2 = 0;
+        apply();
+      });
+    });
+
+    if (inner) {
+      const imgs = inner.querySelectorAll('img');
+      for (const img of imgs) {
+        if (!img.complete) {
+          const onImg = () => apply();
+          img.addEventListener('load', onImg, { once: true });
+          img.addEventListener('error', onImg, { once: true });
+          imgHandlers.push([img, onImg]);
+        }
+      }
+    }
+    timer = setTimeout(cleanup, 1200);
   };
 
   AG.updateScrollBottomButton = function updateScrollBottomButton() {
@@ -310,6 +388,57 @@
     </div>`;
   }
 
+  function extractMessageTouchedFiles(msg) {
+    if (!msg || msg.role !== 'assistant') return [];
+    const blocks = AG.ensureMessageBlocks(msg);
+    const map = new Map();
+    for (const b of blocks) {
+      if (b.type !== 'tool' || !b.tool) continue;
+      const name = String(b.tool.name || '').toLowerCase();
+      if (!/write|edit|replace|patch|notebook_edit/.test(name)) continue;
+      const fp = AG.extractToolFilePath(b.tool);
+      if (!fp) continue;
+      const key = AG.normalizePathKey(fp);
+      const action = /write/.test(name) ? 'W' : 'E';
+      const prev = map.get(key);
+      map.set(key, {
+        fullPath: fp,
+        name: AG.folderBaseName(fp) || fp,
+        action: prev?.action === 'W' ? 'W' : action,
+        count: (prev?.count || 0) + 1
+      });
+    }
+    return Array.from(map.values());
+  }
+
+  function buildMsgTouchedFilesHtml(msg) {
+    if (msg.streaming) return '';
+    const touched = extractMessageTouchedFiles(msg);
+    if (touched.length === 0) return '';
+    const maxShown = 10;
+    const shown = touched.slice(0, maxShown);
+    const extra = touched.length - shown.length;
+    const chipsHtml = shown
+      .map(
+        (f) => `<span class="mtf-chip">
+          <button type="button" class="mtf-file-btn" data-preview-path="${AG.escapeHtml(f.fullPath)}" title="点击预览文件：${AG.escapeHtml(f.fullPath)}">
+            <span class="mtf-act act-${f.action}">${f.action === 'W' ? '写' : '改'}</span>
+            <span class="mtf-name">${AG.escapeHtml(f.name)}</span>
+            ${f.count > 1 ? `<span class="mtf-cnt">×${f.count}</span>` : ''}
+          </button>
+          <button type="button" class="mtf-loc-btn" data-reveal-path="${AG.escapeHtml(f.fullPath)}" title="在资源管理器中定位：${AG.escapeHtml(f.fullPath)}" aria-label="在资源管理器中定位">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          </button>
+        </span>`
+      )
+      .join('');
+    const moreHtml = extra > 0 ? `<span class="mtf-more">+${extra} 个文件</span>` : '';
+    return `<div class="msg-touched-files">
+      <span class="mtf-label">本轮改动 (${touched.length})</span>
+      <div class="mtf-list">${chipsHtml}${moreHtml}</div>
+    </div>`;
+  }
+
   function buildAssistantFooterHtml(msg, msgIdx) {
     if (msg.streaming) return '';
     const metaParts = [];
@@ -326,7 +455,9 @@
     const clock = AG.formatClockTime(msg.timestamp);
     if (clock) metaParts.push(clock);
 
-    return `<div class="msg-footer">
+    const touchedBarHtml = buildMsgTouchedFilesHtml(msg);
+
+    return `${touchedBarHtml}<div class="msg-footer">
       <span title="${AG.escapeHtml(usageTitle)}">${AG.escapeHtml(metaParts.join(' · '))}</span>
       <div class="msg-footer-actions">
         ${
@@ -541,7 +672,9 @@
           continue; // Unchanged text block — zero DOM touch!
         }
         const isStreamingTail = Boolean(msg.streaming && uIdx === units.length - 1);
-        const mdHtml = text ? await AG.getRenderedMarkdown(text, { cache: !isStreamingTail }) : '';
+        const mdHtml = text
+          ? await AG.getRenderedMarkdown(text, { cache: !isStreamingTail, streaming: isStreamingTail })
+          : '';
         if (!AG.state.activeConv || AG.state.activeConv.id !== conv.id) return;
         if (shouldAbort && shouldAbort()) return;
         if (!existing) {
@@ -552,6 +685,9 @@
         }
         existing.dataset.textSig = sig;
         existing.innerHTML = mdHtml;
+        if (!isStreamingTail && existing.isConnected && existing.querySelector('.mermaid-block')) {
+          AG.renderMermaidInContainer?.(existing);
+        }
       } else if (unit.kind === 'thinking') {
         const text = unit.block.text || '';
         const lenStr = String(text.length);
@@ -797,7 +933,7 @@
     }
   };
 
-  AG.renderAllMessages = async function renderAllMessages(autoScroll = true) {
+  AG.renderAllMessages = async function renderAllMessages(autoScroll = true, opts = {}) {
     const gen = ++AG.state.renderGen;
     ++AG.state.patchGen;
     AG.state.isRenderingAll = true;
@@ -835,7 +971,11 @@
         }
       }
       if (uncachedTexts.length > 0) {
-        await Promise.all(uncachedTexts.map((t) => AG.getRenderedMarkdown(t)));
+        if (typeof AG.prewarmRenderedMarkdown === 'function') {
+          await AG.prewarmRenderedMarkdown(uncachedTexts);
+        } else {
+          await Promise.all(uncachedTexts.map((t) => AG.getRenderedMarkdown(t)));
+        }
         if (gen !== AG.state.renderGen) return;
       }
 
@@ -861,11 +1001,15 @@
           const rawDisp = msg.displayText ?? msg.text ?? '';
           const displayText = rawDisp || (msg.attachments?.length ? '（附件消息）' : '');
           const clock = AG.formatClockTime(msg.timestamp);
+          const lineCount = displayText ? displayText.split(/\r?\n/).length : 0;
+          const isLongUser = displayText.length > 600 || lineCount > 12;
+          const collapseMeta = `${lineCount > 1 ? `${lineCount} 行 · ` : ''}${displayText.length} 字`;
           const row = createElementFromHtml(`
             <div class="msg-row user" data-msg-id="${AG.escapeHtml(msg.id)}" data-msg-idx="${i}">
               <div class="msg-user-col">
                 ${buildUserAttachmentsHtml(msg)}
-                <div class="msg-bubble-user">${AG.escapeHtml(displayText)}</div>
+                <div class="msg-bubble-user${isLongUser ? ' is-collapsible is-collapsed' : ''}"${isLongUser ? ` data-collapse-meta="${AG.escapeHtml(collapseMeta)}"` : ''}>${AG.escapeHtml(displayText)}</div>
+                ${isLongUser ? `<button type="button" class="user-bubble-toggle" data-toggle-user-collapse="1">展开全部 (${AG.escapeHtml(collapseMeta)}) ↓</button>` : ''}
                 <div class="msg-user-actions">
                   ${clock ? `<span class="msg-time-hint">${clock}</span>` : ''}
                   <button class="msg-footer-btn" data-copy-user="${i}" title="复制消息">复制</button>
@@ -911,7 +1055,7 @@
       }
 
       if (gen !== AG.state.renderGen) return;
-      const shouldStick = autoScroll && isNearBottom();
+      const shouldStick = Boolean(opts?.forceBottom) || (autoScroll && isNearBottom());
       AG.els.messagesInner.innerHTML = '';
       AG.els.messagesInner.appendChild(frag);
       AG.state.isRenderingAll = false;
@@ -924,8 +1068,11 @@
         AG.els.messagesViewport.scrollTop = AG.els.messagesViewport.scrollHeight;
       }
       AG.updateScrollBottomButton();
+      if (AG.els.messagesInner.querySelector('.mermaid-block')) {
+        AG.renderMermaidInContainer?.(AG.els.messagesInner);
+      }
       if (AG.state.findState.open && AG.state.findState.query) {
-        AG.runFindInChat(false);
+        AG.runFindInChat(false, { allowAutoExpand: false });
       }
 
       // Flush any streaming/done patch that arrived while renderAllMessages was in flight
@@ -972,6 +1119,9 @@
         msg,
         () => myPatchGen !== AG.state.patchGen || !AG.state.activeConv || AG.state.activeConv.id !== convId
       );
+      if (!msg.streaming && blocksEl.querySelector('.mermaid-block[data-mermaid-state="pending"]')) {
+        AG.renderMermaidInContainer?.(blocksEl);
+      }
     }
     if (!AG.state.activeConv || AG.state.activeConv.id !== convId || myPatchGen !== AG.state.patchGen) return;
 
@@ -1310,6 +1460,57 @@
     return true;
   };
 
+  function messageMatchesLowerQuery(msg, lowerQ) {
+    if (!msg || !lowerQ) return false;
+    const rawUser = String(msg.displayText ?? msg.text ?? '');
+    if (rawUser && rawUser.toLowerCase().includes(lowerQ)) return true;
+    if (Array.isArray(msg.blocks)) {
+      for (const b of msg.blocks) {
+        if (!b) continue;
+        if ((b.type === 'text' || b.type === 'thinking') && typeof b.text === 'string' && b.text.toLowerCase().includes(lowerQ)) {
+          return true;
+        }
+        if (b.type === 'tool' && b.tool) {
+          if (typeof b.tool.output === 'string' && b.tool.output.toLowerCase().includes(lowerQ)) return true;
+          if (b.tool.parameters) {
+            try {
+              const pStr = typeof b.tool.parameters === 'string' ? b.tool.parameters : JSON.stringify(b.tool.parameters);
+              if (pStr.toLowerCase().includes(lowerQ)) return true;
+            } catch {}
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  function findFoldedMatchingMsgIndices(conv, lowerQ) {
+    if (!conv || !Array.isArray(conv.messages) || !lowerQ) return [];
+    const startIdx = getCurrentWindowStartIdx(conv);
+    if (startIdx <= 0) return [];
+    const indices = [];
+    for (let i = 0; i < startIdx; i++) {
+      if (messageMatchesLowerQuery(conv.messages[i], lowerQ)) {
+        indices.push(i);
+      }
+    }
+    return indices;
+  }
+
+  AG.ensureMessageIndexMounted = async function ensureMessageIndexMounted(msgIdx) {
+    const conv = AG.state.activeConv;
+    if (!conv || !Array.isArray(conv.messages)) return false;
+    const idx = Number(msgIdx);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= conv.messages.length) return false;
+    const startIdx = getCurrentWindowStartIdx(conv);
+    if (idx < startIdx) {
+      const needed = conv.messages.length - idx + 4;
+      AG.state.renderedMsgWindow = { convId: conv.id, count: Math.min(conv.messages.length, needed) };
+      await AG.renderAllMessages(false);
+    }
+    return true;
+  };
+
   // In-Conversation Find (Ctrl+F)
   AG.clearFindHighlights = function clearFindHighlights() {
     AG.els.messagesInner.querySelectorAll('mark.find-highlight').forEach((mark) => {
@@ -1320,17 +1521,36 @@
       }
     });
     AG.state.findState.matches = [];
+    AG.state.findState.foldedMsgIndices = [];
     AG.state.findState.current = -1;
     AG.els.findCount.textContent = '0 / 0';
   };
 
-  AG.runFindInChat = function runFindInChat(scrollToFirst = true) {
+  let findExpandGen = 0;
+
+  AG.runFindInChat = function runFindInChat(scrollToFirst = true, opts = {}) {
     AG.clearFindHighlights();
     const query = (AG.els.findInput.value || '').trim();
     AG.state.findState.query = query;
     if (!query) return;
 
     const lowerQ = query.toLowerCase();
+    const conv = AG.state.activeConv;
+    const foldedIndices = findFoldedMatchingMsgIndices(conv, lowerQ);
+    AG.state.findState.foldedMsgIndices = foldedIndices;
+    const preferMsgIdx = Number.isInteger(opts?.preferMsgIdx) ? opts.preferMsgIdx : -1;
+    const allowAutoExpand = opts?.allowAutoExpand !== false;
+
+    // If caller asked for a specific folded message (e.g. sidebar search hit), mount just enough to reach it!
+    const winStart = getCurrentWindowStartIdx(conv);
+    if (allowAutoExpand && preferMsgIdx >= 0 && preferMsgIdx < winStart) {
+      const myGen = ++findExpandGen;
+      AG.ensureMessageIndexMounted(preferMsgIdx).then(() => {
+        if (myGen !== findExpandGen || !AG.state.findState.open || AG.state.findState.query !== query) return;
+        AG.runFindInChat(scrollToFirst, { preferMsgIdx, allowAutoExpand: false });
+      });
+      return;
+    }
 
     // Hydrate lazy .thinking-body ONLY for thinking cards whose text actually matches the query
     AG.els.messagesInner.querySelectorAll('.thinking-card').forEach((cardEl) => {
@@ -1402,15 +1622,74 @@
 
     AG.state.findState.matches = matches;
     if (matches.length > 0) {
-      AG.state.findState.current = 0;
+      let targetMatchIdx = 0;
+      if (preferMsgIdx >= 0) {
+        const preferred = matches.findIndex((m) => Number(m.closest('.msg-row')?.dataset.msgIdx) === preferMsgIdx);
+        if (preferred >= 0) targetMatchIdx = preferred;
+      }
+      AG.state.findState.current = targetMatchIdx;
       AG.highlightActiveFindMatch(scrollToFirst);
+    } else if (allowAutoExpand && foldedIndices.length > 0) {
+      // No hits in visible window, but older folded messages match — expand ONLY down to the newest matching folded message!
+      const targetMsgIdx = foldedIndices[foldedIndices.length - 1];
+      const myGen = ++findExpandGen;
+      AG.els.findCount.textContent = `展开历史 (+${foldedIndices.length})…`;
+      AG.ensureMessageIndexMounted(targetMsgIdx).then(() => {
+        if (myGen !== findExpandGen || !AG.state.findState.open || AG.state.findState.query !== query) return;
+        AG.runFindInChat(scrollToFirst, { preferMsgIdx: targetMsgIdx, allowAutoExpand: false });
+      });
     } else {
-      AG.els.findCount.textContent = '0 / 0';
+      AG.els.findCount.textContent = foldedIndices.length > 0 ? `0 / 0 (+${foldedIndices.length} 历史)` : '0 / 0';
     }
   };
 
+  function setCodeBlockCollapsed(blockEl, collapsed) {
+    if (!blockEl) return;
+    blockEl.classList.toggle('is-collapsed', collapsed);
+    const lines = Number(blockEl.dataset.lineCount) || 0;
+    const headBtn = blockEl.querySelector('.collapse-code-btn');
+    if (headBtn) headBtn.textContent = collapsed ? '展开' : '收起';
+    const pillBtn = blockEl.querySelector('.code-expand-pill');
+    if (pillBtn) pillBtn.textContent = collapsed ? `展开全部 ${lines} 行 ↓` : '收起代码块 ↑';
+  }
+
+  function setUserBubbleCollapsed(bubbleEl, collapsed) {
+    if (!bubbleEl) return;
+    bubbleEl.classList.toggle('is-collapsed', collapsed);
+    const col = bubbleEl.closest('.msg-user-col');
+    const toggleBtn = col?.querySelector('[data-toggle-user-collapse]');
+    const meta = bubbleEl.dataset.collapseMeta || '';
+    if (toggleBtn) {
+      toggleBtn.textContent = collapsed ? `展开全部 (${meta}) ↓` : '收起 ↑';
+    }
+  }
+
+  document.addEventListener('click', (e) => {
+    const codeTog = e.target.closest('[data-toggle-code-collapse]');
+    if (codeTog) {
+      const block = codeTog.closest('.code-block.is-collapsible');
+      if (block) {
+        e.stopPropagation();
+        setCodeBlockCollapsed(block, !block.classList.contains('is-collapsed'));
+      }
+      return;
+    }
+    const userTog = e.target.closest('[data-toggle-user-collapse]');
+    if (userTog) {
+      const bubble = userTog.closest('.msg-user-col')?.querySelector('.msg-bubble-user.is-collapsible');
+      if (bubble) {
+        e.stopPropagation();
+        setUserBubbleCollapsed(bubble, !bubble.classList.contains('is-collapsed'));
+      }
+    }
+  });
+
   function revealFoldedMatchAncestors(markEl) {
     if (!markEl) return;
+    const collapsedCode = markEl.closest('.code-block.is-collapsed');
+    if (collapsedCode) setCodeBlockCollapsed(collapsedCode, false);
+    const collapsedUser = markEl.closest('.msg-bubble-user.is-collapsed');
+    if (collapsedUser) setUserBubbleCollapsed(collapsedUser, false);
     const thinkingCard = markEl.closest('.thinking-card');
     if (thinkingCard) {
       AG.ensureThinkingBodyPopulated(thinkingCard);
@@ -1440,9 +1719,10 @@
 
   AG.highlightActiveFindMatch = function highlightActiveFindMatch(scroll = true) {
     const fs = AG.state.findState;
+    const foldedCnt = Array.isArray(fs.foldedMsgIndices) ? fs.foldedMsgIndices.length : 0;
     fs.matches.forEach((m) => m.classList.remove('active'));
     if (fs.matches.length === 0) {
-      AG.els.findCount.textContent = '0 / 0';
+      AG.els.findCount.textContent = foldedCnt > 0 ? `0 / 0 (+${foldedCnt} 历史)` : '0 / 0';
       return;
     }
     if (fs.current < 0) fs.current = fs.matches.length - 1;
@@ -1450,21 +1730,39 @@
     const active = fs.matches[fs.current];
     revealFoldedMatchAncestors(active);
     active.classList.add('active');
-    AG.els.findCount.textContent = `${fs.current + 1} / ${fs.matches.length}`;
+    AG.els.findCount.textContent =
+      foldedCnt > 0 ? `${fs.current + 1} / ${fs.matches.length} (+${foldedCnt} 历史)` : `${fs.current + 1} / ${fs.matches.length}`;
     if (scroll) {
+      AG.cancelPinScrollToBottom?.();
       active.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   };
 
-  AG.openFindBar = function openFindBar() {
+  AG.navigateFindMatch = async function navigateFindMatch(delta) {
+    const fs = AG.state.findState;
+    const folded = Array.isArray(fs.foldedMsgIndices) ? fs.foldedMsgIndices : [];
+    const nextIdx = fs.current + delta;
+    // When stepping past the top (or wrapping past the bottom) and older folded matches exist, expand on demand!
+    if (folded.length > 0 && ((delta < 0 && nextIdx < 0) || (delta > 0 && nextIdx >= fs.matches.length))) {
+      const targetMsgIdx = delta < 0 ? folded[folded.length - 1] : folded[0];
+      const q = fs.query;
+      const myGen = ++findExpandGen;
+      await AG.ensureMessageIndexMounted(targetMsgIdx);
+      if (myGen !== findExpandGen || !AG.state.findState.open || AG.state.findState.query !== q) return;
+      AG.runFindInChat(true, { preferMsgIdx: targetMsgIdx, allowAutoExpand: false });
+      return;
+    }
+    fs.current = nextIdx;
+    AG.highlightActiveFindMatch(true);
+  };
+
+  AG.openFindBar = function openFindBar(opts = {}) {
     AG.state.findState.open = true;
     AG.els.findBar.style.display = 'flex';
     AG.els.findInput.focus();
     AG.els.findInput.select();
-    if (AG.els.messagesInner?.querySelector('[data-history-banner]')) {
-      AG.loadOlderMessages('all');
-    } else if (AG.els.findInput.value.trim()) {
-      AG.runFindInChat(true);
+    if (!opts?.skipInitialRun && AG.els.findInput.value.trim()) {
+      AG.runFindInChat(true, opts);
     }
   };
 
@@ -1472,5 +1770,160 @@
     AG.state.findState.open = false;
     AG.els.findBar.style.display = 'none';
     AG.clearFindHighlights();
+  };
+
+  // =========================================================================
+  // Conversation Prompt Outline / Quick Jump Popover (for long conversations)
+  // =========================================================================
+  function getCurrentWindowStartIdx(conv) {
+    const total = Array.isArray(conv?.messages) ? conv.messages.length : 0;
+    if (total <= WINDOW_THRESHOLD) return 0;
+    const count =
+      AG.state.renderedMsgWindow?.convId === conv.id
+        ? Math.max(INITIAL_RENDER_WINDOW, AG.state.renderedMsgWindow.count)
+        : INITIAL_RENDER_WINDOW;
+    return Math.max(0, total - count);
+  }
+
+  AG.buildChatOutlineEntries = function buildChatOutlineEntries(conv) {
+    if (!conv || !Array.isArray(conv.messages) || conv.messages.length === 0) return [];
+    const startIdx = getCurrentWindowStartIdx(conv);
+    const entries = [];
+    let turnNum = 0;
+    for (let i = 0; i < conv.messages.length; i++) {
+      const m = conv.messages[i];
+      if (!m || m.role !== 'user') continue;
+      turnNum++;
+      const raw = String(m.rawText ?? m.displayText ?? m.text ?? '')
+        .replace(/^\[编排[^\]]*\]\s*/, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const attFallback =
+        Array.isArray(m.attachments) && m.attachments.length > 0
+          ? `[附件: ${m.attachments[0].name || m.attachments.length + ' 项'}]`
+          : '（空消息）';
+      const preview = raw || attFallback;
+      entries.push({
+        msgIdx: i,
+        msgId: m.id || '',
+        turnNum,
+        preview: preview.length > 84 ? `${preview.slice(0, 84)}…` : preview,
+        fullText: preview,
+        clock: AG.formatClockTime(m.timestamp),
+        folded: i < startIdx
+      });
+    }
+    return entries;
+  };
+
+  AG.renderChatOutline = function renderChatOutline(query = '') {
+    const pop = AG.els.chatOutlinePopover;
+    if (!pop) return;
+    const conv = AG.state.activeConv;
+    const entries = AG.buildChatOutlineEntries(conv);
+    const q = String(query || '').trim().toLowerCase();
+    const filtered = q
+      ? entries.filter((it) => it.fullText.toLowerCase().includes(q) || `#${it.turnNum}`.includes(q))
+      : entries;
+
+    const showFilter = entries.length >= 5;
+    const existingInput = pop.querySelector('#co-filter-input');
+    const keepInput = Boolean(showFilter && existingInput);
+
+    const listHtml =
+      filtered.length === 0
+        ? `<div class="co-empty">${entries.length === 0 ? '当前对话暂无历史提问' : '未找到匹配的提问'}</div>`
+        : filtered
+            .map(
+              (it) => `<button type="button" class="co-item ${it.folded ? 'is-folded' : ''}" data-outline-idx="${it.msgIdx}" title="${AG.escapeHtml(it.fullText)}">
+                <span class="co-turn-num">#${it.turnNum}</span>
+                <span class="co-text">${AG.escapeHtml(it.preview)}</span>
+                <span class="co-meta">
+                  ${it.folded ? '<span class="co-folded-tag">历史</span>' : ''}
+                  ${it.clock ? `<span>${AG.escapeHtml(it.clock)}</span>` : ''}
+                </span>
+              </button>`
+            )
+            .join('');
+
+    if (keepInput) {
+      const listEl = pop.querySelector('.co-list');
+      const countEl = pop.querySelector('.co-count');
+      if (listEl) listEl.innerHTML = listHtml;
+      if (countEl) countEl.textContent = q ? `${filtered.length} / ${entries.length} 轮` : `共 ${entries.length} 轮提问`;
+      return;
+    }
+
+    const filterHtml = showFilter
+      ? `<div class="co-search-row">
+           <input type="text" id="co-filter-input" class="co-filter-input" placeholder="筛选提问关键词或 #轮次…" value="${AG.escapeHtml(query)}" />
+         </div>`
+      : '';
+
+    pop.innerHTML = `
+      <div class="co-head">
+        <span class="co-title">提问目录</span>
+        <span class="co-count">${q ? `${filtered.length} / ${entries.length} 轮` : `共 ${entries.length} 轮提问`}</span>
+      </div>
+      ${filterHtml}
+      <div class="co-list">${listHtml}</div>
+      ${
+        entries.length > 0
+          ? `<div class="co-foot">
+               <button type="button" class="co-foot-btn" data-outline-edge="top">↑ 第一轮</button>
+               <button type="button" class="co-foot-btn" data-outline-edge="bottom">↓ 最新一轮</button>
+             </div>`
+          : ''
+      }`;
+  };
+
+  AG.closeChatOutline = function closeChatOutline() {
+    if (AG.els.chatOutlinePopover) AG.els.chatOutlinePopover.style.display = 'none';
+    if (AG.els.btnChatOutline) AG.els.btnChatOutline.classList.remove('active');
+  };
+
+  AG.toggleChatOutline = function toggleChatOutline() {
+    const pop = AG.els.chatOutlinePopover;
+    if (!pop) return;
+    const isOpen = pop.style.display === 'flex';
+    if (isOpen) {
+      AG.closeChatOutline();
+      return;
+    }
+    AG.closeAllPopovers('outline');
+    AG.renderChatOutline('');
+    pop.style.display = 'flex';
+    if (AG.els.btnChatOutline) AG.els.btnChatOutline.classList.add('active');
+    // Scroll outline list to bottom so the most recent turns are immediately visible, and focus filter if present
+    const listEl = pop.querySelector('.co-list');
+    if (listEl) listEl.scrollTop = listEl.scrollHeight;
+    const filterInp = pop.querySelector('#co-filter-input');
+    if (filterInp) setTimeout(() => filterInp.focus(), 16);
+  };
+
+  AG.jumpToMessageIndex = async function jumpToMessageIndex(msgIdx) {
+    const conv = AG.state.activeConv;
+    if (!conv || !Array.isArray(conv.messages)) return false;
+    const idx = Number(msgIdx);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= conv.messages.length) return false;
+
+    const startIdx = getCurrentWindowStartIdx(conv);
+    if (idx < startIdx) {
+      const needed = conv.messages.length - idx + 4;
+      AG.state.renderedMsgWindow = { convId: conv.id, count: Math.min(conv.messages.length, needed) };
+      await AG.renderAllMessages(false);
+    }
+
+    const row = AG.els.messagesInner?.querySelector(`.msg-row[data-msg-idx="${idx}"]`);
+    if (!row) return false;
+    AG.cancelPinScrollToBottom?.();
+    AG.closeChatOutline();
+    row.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    row.classList.remove('msg-jump-flash');
+    void row.offsetWidth;
+    row.classList.add('msg-jump-flash');
+    setTimeout(() => row.classList.remove('msg-jump-flash'), 1500);
+    AG.updateScrollBottomButton();
+    return true;
   };
 })();

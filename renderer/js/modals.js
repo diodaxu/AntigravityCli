@@ -258,6 +258,105 @@
     AG.onModalClosed(AG.els.quickChipsModal);
   };
 
+  function collectDraftReferencedFileNames() {
+    const names = new Set();
+    const pushList = (list) => {
+      if (!Array.isArray(list)) return;
+      for (const a of list) {
+        if (!a || !a.path) continue;
+        const base = String(a.path).split(/[\\/]/).pop();
+        if (base) names.add(base);
+      }
+    };
+    pushList(AG.state.attachedFiles);
+    if (AG.state.drafts instanceof Map) {
+      for (const d of AG.state.drafts.values()) {
+        pushList(d?.attachments);
+      }
+    }
+    return Array.from(names);
+  }
+
+  let lastStorageStats = null;
+
+  AG.refreshSettingsStorageStats = async function refreshSettingsStorageStats() {
+    const gridEl = document.getElementById('set-storage-grid');
+    const hintEl = document.getElementById('set-storage-orphan-hint');
+    const cleanBtn = document.getElementById('btn-storage-cleanup');
+    if (!gridEl || typeof AG.api?.getStorageStats !== 'function') return;
+    gridEl.innerHTML = '<span class="storage-loading-txt">正在统计本地空间…</span>';
+    if (cleanBtn) cleanBtn.disabled = true;
+    try {
+      const res = await AG.api.getStorageStats({
+        extraReferencedNames: collectDraftReferencedFileNames()
+      });
+      if (!res || !res.ok) {
+        gridEl.innerHTML = `<span class="storage-loading-txt">统计失败：${AG.escapeHtml(res?.error || '未知错误')}</span>`;
+        return;
+      }
+      lastStorageStats = res;
+      const items = [
+        ...(Array.isArray(res.dirs) ? res.dirs : []),
+        {
+          key: 'brain',
+          label: 'CLI Brain',
+          count: res.brainStats?.count || 0,
+          bytes: res.brainStats?.bytes || 0
+        }
+      ];
+      gridEl.innerHTML = items
+        .map(
+          (d) => `<div class="storage-stat-cell" title="${AG.escapeHtml(d.path || res.brainDir || '')}">
+            <span class="storage-stat-lbl">${AG.escapeHtml(d.label)}</span>
+            <span class="storage-stat-val">${AG.escapeHtml(AG.formatFileSize(d.bytes || 0))}</span>
+            <span class="storage-stat-cnt">${d.count || 0} 个文件</span>
+          </div>`
+        )
+        .join('');
+      if (hintEl) {
+        const totalStr = AG.formatFileSize(res.totalDesktopBytes || 0);
+        hintEl.textContent =
+          res.orphanCount > 0
+            ? `桌面数据共 ${totalStr} · 发现 ${res.orphanCount} 个无引用孤立附件（可释放 ${AG.formatFileSize(res.orphanBytes || 0)}）`
+            : `桌面数据共 ${totalStr} · 暂无可清理的孤立附件`;
+      }
+      if (cleanBtn) {
+        cleanBtn.disabled = !(res.orphanCount > 0);
+        cleanBtn.textContent =
+          res.orphanCount > 0
+            ? `清理孤立附件 (${res.orphanCount})`
+            : '无需清理';
+      }
+    } catch (err) {
+      gridEl.innerHTML = `<span class="storage-loading-txt">统计失败：${AG.escapeHtml(err?.message || '')}</span>`;
+    }
+  };
+
+  AG.runStorageOrphanCleanup = async function runStorageOrphanCleanup() {
+    if (!lastStorageStats || !(lastStorageStats.orphanCount > 0)) return;
+    const confirmed = await AG.openConfirm(
+      '清理无引用孤立附件',
+      `将安全删除 ${lastStorageStats.orphanCount} 个未被任何对话或草稿引用的历史截图/上传文件（约 ${AG.formatFileSize(lastStorageStats.orphanBytes || 0)}），不会影响任何对话记录。确认清理？`,
+      '立即清理'
+    );
+    if (!confirmed) return;
+    const res = await AG.api.cleanupOrphanAttachments({
+      extraReferencedNames: collectDraftReferencedFileNames()
+    });
+    if (res && res.ok) {
+      AG.showToast(`已清理 ${res.removedCount} 个孤立附件，释放 ${AG.formatFileSize(res.freedBytes || 0)}`);
+      await AG.refreshSettingsStorageStats();
+    } else {
+      AG.showToast(res?.error || '清理失败', 'error');
+    }
+  };
+
+  AG.openStorageDataDir = function openStorageDataDir() {
+    if (lastStorageStats?.dataDir) {
+      AG.api.openInExplorer(lastStorageStats.dataDir);
+    }
+  };
+
   // Settings Modal
   AG.openSettings = function openSettings() {
     const s = AG.state.settings;
@@ -268,6 +367,12 @@
     AG.els.setEffort.value = s.effort || '';
     AG.els.setMode.value = s.mode || '';
     AG.els.setSendKey.value = s.sendOnEnter === false ? 'ctrl-enter' : 'enter';
+    if (AG.els.setUiZoom) {
+      const z = Number(s.uiZoom) || 1;
+      const opts = [0.85, 0.9, 1, 1.1, 1.2, 1.3];
+      const closest = opts.reduce((best, v) => (Math.abs(v - z) < Math.abs(best - z) ? v : best), 1);
+      AG.els.setUiZoom.value = String(closest);
+    }
     AG.els.setSkipPerm.checked = Boolean(s.skipPermissions);
     AG.els.setSandbox.checked = Boolean(s.sandbox);
     AG.els.setNotify.checked = s.notifyOnBackgroundDone !== false;
@@ -288,6 +393,7 @@
 
     AG.els.settingsModal.style.display = 'flex';
     AG.onModalOpened(AG.els.settingsModal);
+    AG.refreshSettingsStorageStats();
 
     if (typeof AG.api?.getDesktopShortcutStatus === 'function' && AG.els.btnCreateDesktopShortcut) {
       AG.api
@@ -324,6 +430,7 @@
       effort: AG.els.setEffort.value,
       mode: AG.els.setMode.value,
       sendOnEnter: AG.els.setSendKey.value === 'enter',
+      uiZoom: AG.els.setUiZoom ? Number(AG.els.setUiZoom.value) || 1 : (AG.state.settings.uiZoom || 1),
       skipPermissions: AG.els.setSkipPerm.checked,
       sandbox: AG.els.setSandbox.checked,
       notifyOnBackgroundDone: AG.els.setNotify.checked,
@@ -334,6 +441,7 @@
     };
     const prevShowTools = Boolean(AG.state.settings.showToolSteps);
     AG.state.settings = await AG.api.saveSettings(updated);
+    AG.applyUiZoom?.(AG.state.settings.uiZoom || 1, { persist: false, toast: false });
     if (Boolean(AG.state.settings.showToolSteps) !== prevShowTools) {
       AG.renderAllMessages(false);
     }
@@ -607,10 +715,10 @@
           run: async () => {
             await AG.openConversation(h.convId);
             if (h.matchIn !== 'title') {
-              AG.openFindBar();
+              AG.openFindBar({ skipInitialRun: true });
               if (AG.els.findInput) {
                 AG.els.findInput.value = q;
-                AG.runFindInChat(true);
+                AG.runFindInChat(true, { preferMsgIdx: Number.isInteger(h.msgIdx) ? h.msgIdx : -1 });
               }
             }
           }
