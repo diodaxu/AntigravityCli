@@ -1721,7 +1721,11 @@ ipcMain.handle('app:create-desktop-shortcut', () => {
         icon: fs.existsSync(icoPath) ? icoPath : process.execPath,
         iconIndex: 0
       };
-      const ok = shell.writeShortcutLink(shortcutPath, 'replace', opts);
+      const desktopDir = path.dirname(shortcutPath);
+      if (!fs.existsSync(desktopDir)) {
+        fs.mkdirSync(desktopDir, { recursive: true });
+      }
+      const ok = shell.writeShortcutLink(shortcutPath, 'create', opts);
       if (!ok) {
         return { ok: false, error: '系统拒绝写入桌面快捷方式，请检查桌面目录权限' };
       }
