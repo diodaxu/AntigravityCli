@@ -932,7 +932,13 @@
               <input type="text" id="acc-search-input" placeholder="筛选备注、邮箱或账号类型…" />
             </div>
             <div class="acc-toolbar-actions">
+              <select class="compact-select acc-sort-select" id="acc-sort-select" title="账号列表排序方式" style="display:none">
+                <option value="default">默认排序</option>
+                <option value="gemini_5h">Gemini 5H 优先</option>
+                <option value="claude_5h">Claude 5H 优先</option>
+              </select>
               <button type="button" class="btn-primary compact-btn" id="btn-acc-refresh-all-quota" title="依次刷新账号库中所有账号的实时额度（刷新后自动恢复原账号）">一键刷新全部额度</button>
+              <button type="button" class="btn-secondary compact-btn danger-text" id="btn-acc-cancel-refresh" style="display:none" title="停止剩余账号的额度刷新并立即恢复原凭证">停止</button>
               <button type="button" class="btn-secondary compact-btn" id="btn-acc-import-current" title="将当前系统已登录的 CLI 账号保存到账号库">导入当前账号</button>
               <button type="button" class="btn-secondary compact-btn" id="btn-acc-export" title="导出账号信息与明文 Refresh Token（支持 JSON 与 邮箱----RT 文本格式）">导出账号 (含 RT)</button>
             </div>

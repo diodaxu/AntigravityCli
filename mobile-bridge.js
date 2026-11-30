@@ -1903,6 +1903,10 @@ class MobileBridgeServer {
   }
 
   async dispatchMobilePrompt(params) {
+    const am = this._getAccountManager ? this._getAccountManager() : this._fallbackAccountManager;
+    if (am && typeof am.isSwappingCredentials === 'function' && am.isSwappingCredentials()) {
+      return { ok: false, busy: true, error: '电脑端正在切换账号或刷新账号额度，请稍候几秒后再发送' };
+    }
     const settings = this.storage.getSettings();
     const convId = params.convId || uid('local');
     if (this.deletedConvIds.has(convId)) {
@@ -2771,6 +2775,30 @@ class MobileBridgeServer {
       return this._sendJson(res, 200, swRes);
     }
 
+    // POST /api/accounts/refresh-one-quota
+    if (req.method === 'POST' && pathname === '/api/accounts/refresh-one-quota') {
+      const body = await this._readJsonBody(req);
+      const accountId = String(body.accountId || '').trim();
+      if (!accountId) {
+        return this._sendJson(res, 400, { ok: false, error: '缺少 accountId' });
+      }
+      const am = this._getAccounts();
+      const oneRes = await am.refreshAccountQuota(accountId, { force: Boolean(body.force) });
+      if (oneRes?.activeQuota && oneRes.activeQuota.ok) {
+        this._cachedQuota = oneRes.activeQuota;
+        this.broadcastWs({ event: 'quota:updated', quota: oneRes.activeQuota });
+      }
+      if (oneRes?.state) {
+        this.broadcastWs({ event: 'accounts:updated', state: oneRes.state });
+        this.onDesktopSync({
+          type: 'mobile:accounts-changed',
+          state: oneRes.state,
+          quota: oneRes.activeQuota || null
+        });
+      }
+      return this._sendJson(res, 200, oneRes);
+    }
+
     // POST /api/accounts/refresh-all-quotas
     if (req.method === 'POST' && pathname === '/api/accounts/refresh-all-quotas') {
       const body = await this._readJsonBody(req);
@@ -2795,6 +2823,12 @@ class MobileBridgeServer {
         });
       }
       return this._sendJson(res, 200, refRes);
+    }
+
+    // POST /api/accounts/cancel-refresh-all
+    if (req.method === 'POST' && pathname === '/api/accounts/cancel-refresh-all') {
+      const am = this._getAccounts();
+      return this._sendJson(res, 200, am.cancelRefreshAllQuotas());
     }
 
     // POST /api/accounts/import-current
@@ -3115,6 +3149,10 @@ class MobileBridgeServer {
     // Side Chat endpoints (isolated companion chat synced across Desktop <-> Mobile)
     const sideSendMatch = pathname.match(/^\/api\/sidechat\/([^/]+)\/send$/);
     if (req.method === 'POST' && sideSendMatch) {
+      const am = this._getAccountManager ? this._getAccountManager() : this._fallbackAccountManager;
+      if (am && typeof am.isSwappingCredentials === 'function' && am.isSwappingCredentials()) {
+        return this._sendJson(res, 409, { ok: false, busy: true, error: '电脑端正在切换账号或刷新账号额度，请稍候几秒后再发送' });
+      }
       const scopeId = decodeURIComponent(sideSendMatch[1]);
       const body = await this._readJsonBody(req, 1024 * 1024);
       const resData = this.sideChatManager.send({

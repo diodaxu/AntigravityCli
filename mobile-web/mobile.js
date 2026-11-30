@@ -69,7 +69,12 @@
     accountsLoading: false,
     accountsBusy: false,
     accountsRefreshProgress: null,
+    accountsCancelling: false,
+    accountsSort: 'default',
     mobileAccRtOpen: false,
+    mobileAccRtDraftInput: '',
+    mobileAccRtDraftLabel: '',
+    modelPickerExpandedBase: '',
     apkAvailable: false,
     serverAppVersion: null,
     browserWebHash: '',
@@ -5084,34 +5089,84 @@
   const M_CLAUDE_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg>';
   const M_CLOCK_SVG = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>';
 
+  function mAccGroupShortName(rawName) {
+    const s = String(rawName || '').trim();
+    if (/gemini/i.test(s)) return 'Gemini';
+    if (/claude/i.test(s)) return 'Claude';
+    if (/gpt/i.test(s)) return 'GPT';
+    return s.replace(/\s*(quota|配额)\s*$/i, '').trim().slice(0, 12) || '模型';
+  }
+
   function mAccQuotaSummary(quota) {
     if (!quota || !quota.ok || !Array.isArray(quota.groups) || quota.groups.length === 0) return null;
-    const gem = quota.groups.find((g) => /gemini/i.test(g.name || '')) || quota.groups[0];
-    const claude = quota.groups.find((g) => /claude|gpt/i.test(g.name || '')) || null;
-    const bucket = (g, win) => {
-      const b = (g?.buckets || []).find((x) => x.window === win);
+    const toBucket = (b) => {
       if (!b || typeof b.remaining_fraction !== 'number') return null;
       return {
         pct: Math.max(0, Math.min(100, Math.round(b.remaining_fraction * 100))),
-        resetTime: b.reset_time || ''
+        resetTime: b.reset_time || '',
+        window: b.window || '',
+        name: b.name || ''
       };
     };
-    const g5 = bucket(gem, '5h');
-    const gW = bucket(gem, 'weekly');
-    const c5 = claude ? bucket(claude, '5h') : null;
-    const cW = claude ? bucket(claude, 'weekly') : null;
+    const groups = quota.groups.map((g) => {
+      const rawName = String(g?.name || '').trim() || '模型';
+      const fullName = rawName.replace(/\s*(quota|配额)\s*$/i, '').trim() || rawName;
+      const shortName = mAccGroupShortName(rawName);
+      const kind = /claude|gpt/i.test(rawName) ? 'claude' : 'gemini';
+      const buckets = Array.isArray(g?.buckets) ? g.buckets : [];
+      const b5h = toBucket(buckets.find((x) => x.window === '5h'));
+      const bWk = toBucket(buckets.find((x) => x.window === 'weekly'));
+      const extraBuckets = buckets
+        .filter((x) => x && x.window !== '5h' && x.window !== 'weekly')
+        .map(toBucket)
+        .filter(Boolean);
+      return { kind, rawName, fullName, shortName, b5h, bWk, extraBuckets };
+    });
+    const gem = groups.find((g) => /gemini/i.test(g.rawName)) || groups[0];
+    const claude = groups.find((g) => /claude|gpt/i.test(g.rawName)) || null;
     return {
-      gem5h: g5 ? g5.pct : null,
-      gemWk: gW ? gW.pct : null,
-      gem5hReset: g5?.resetTime || '',
-      gemWkReset: gW?.resetTime || '',
-      claude5h: c5 ? c5.pct : null,
-      claudeWk: cW ? cW.pct : null,
-      claude5hReset: c5?.resetTime || '',
-      claudeWkReset: cW?.resetTime || '',
+      groups,
+      gem5h: gem?.b5h ? gem.b5h.pct : null,
+      gemWk: gem?.bWk ? gem.bWk.pct : null,
+      claude5h: claude?.b5h ? claude.b5h.pct : null,
+      claudeWk: claude?.bWk ? claude.bWk.pct : null,
       credits: quota.credits ? Number(quota.credits.remaining || 0) : null,
       fetchedAt: quota.fetchedAt || 0
     };
+  }
+
+  function mSortAccounts(accounts, sortMode) {
+    if (!Array.isArray(accounts) || sortMode === 'default') return accounts;
+    const scoreOf = (a) => {
+      const qs = mAccQuotaSummary(a.quota);
+      if (!qs) return { p: -1, s: -1 };
+      if (sortMode === 'claude_5h') {
+        return { p: qs.claude5h !== null ? qs.claude5h : -1, s: qs.claudeWk !== null ? qs.claudeWk : -1 };
+      }
+      return { p: qs.gem5h !== null ? qs.gem5h : -1, s: qs.gemWk !== null ? qs.gemWk : -1 };
+    };
+    return accounts.slice().sort((a, b) => {
+      const sa = scoreOf(a);
+      const sb = scoreOf(b);
+      if (sb.p !== sa.p) return sb.p - sa.p;
+      if (sb.s !== sa.s) return sb.s - sa.s;
+      return (b.isActive ? 1 : 0) - (a.isActive ? 1 : 0);
+    });
+  }
+
+  function mRenderQuotaCardsForSummary(qs) {
+    if (!qs || !Array.isArray(qs.groups) || qs.groups.length === 0) return [];
+    const c5 = [];
+    const cW = [];
+    const cE = [];
+    for (const g of qs.groups) {
+      if (g.b5h) c5.push(mRenderQuotaBarCard(g.kind, `${g.shortName} 5H`, g.b5h.pct, g.b5h.resetTime, '5h'));
+      if (g.bWk) cW.push(mRenderQuotaBarCard(g.kind, `${g.shortName} 周配额`, g.bWk.pct, g.bWk.resetTime, 'weekly'));
+      for (const eb of g.extraBuckets || []) {
+        cE.push(mRenderQuotaBarCard(g.kind, `${g.shortName} ${eb.window || eb.name || ''}`.trim(), eb.pct, eb.resetTime, '5h'));
+      }
+    }
+    return [...c5, ...cW, ...cE].filter(Boolean);
   }
 
   function mAccResetShort(iso) {
@@ -5273,10 +5328,11 @@
           </div>
         </div>`;
 
+    const sortedAccounts = mSortAccounts(accounts, state.accountsSort || 'default');
     const listHtml =
-      accounts.length === 0
+      sortedAccounts.length === 0
         ? '<div class="s-card" style="color:var(--text-muted);font-size:12.5px">电脑端账号库暂无已保存账号。你可以在电脑端添加，或点击下方「使用 RT 登录」。</div>'
-        : accounts
+        : sortedAccounts
             .map((a) => {
               const title = mAccTitle(a);
               const subText = a.label && a.email ? a.email : (a.rtPreview ? `RT: ${a.rtPreview}` : mAccAuthBadge(a.authMethod));
@@ -5288,20 +5344,14 @@
               if (a.status === 'error') {
                 metaPills.push('<span class="m-acc-pill err">上次校验异常</span>');
               }
-              const qCards = qs
-                ? [
-                    mRenderQuotaBarCard('gemini', 'Gemini 5H', qs.gem5h, qs.gem5hReset, '5h'),
-                    mRenderQuotaBarCard('claude', 'Claude 5H', qs.claude5h, qs.claude5hReset, '5h'),
-                    mRenderQuotaBarCard('gemini', 'Gemini 周配额', qs.gemWk, qs.gemWkReset, 'weekly'),
-                    mRenderQuotaBarCard('claude', 'Claude 周配额', qs.claudeWk, qs.claudeWkReset, 'weekly')
-                  ].filter(Boolean)
-                : [];
+              const qCards = mRenderQuotaCardsForSummary(qs);
               const quotaGridHtml = qCards.length > 0
                 ? `<div class="m-acc-q-grid">${qCards.join('')}</div>`
-                : '<div style="font-size:11px;color:var(--text-muted)">暂无额度数据 · 点击上方按钮一键刷新</div>';
+                : '<div style="font-size:11px;color:var(--text-muted)">暂无额度数据 · 点击上方或卡片右侧刷新</div>';
+              const refreshOneBtn = `<button class="m-acc-mini-btn" data-m-acc-refresh-one="${esc(a.id)}" type="button" ${busy || !a.hasRt ? 'disabled' : ''}>刷新</button>`;
               const btnHtml = a.isActive
-                ? '<span class="m-acc-pill ok">使用中</span>'
-                : `<button class="m-acc-sw-btn" data-m-acc-switch="${esc(a.id)}" type="button" ${busy ? 'disabled' : ''}>${busy ? '处理中…' : '切换'}</button>`;
+                ? `<div class="m-acc-card-btns"><span class="m-acc-pill ok">使用中</span>${refreshOneBtn}</div>`
+                : `<div class="m-acc-card-btns">${refreshOneBtn}<button class="m-acc-sw-btn" data-m-acc-switch="${esc(a.id)}" type="button" ${busy ? 'disabled' : ''}>${busy ? '处理中…' : '切换'}</button></div>`;
               return `<div class="m-acc-card ${a.isActive ? 'active' : ''}">
                 <div class="m-acc-card-top">
                   <div class="d-acc-avatar" style="background:${mAccAvatarBg(a.email || a.label || a.id)}">${esc(mAccInitial(a))}</div>
@@ -5319,9 +5369,22 @@
     const prog = state.accountsRefreshProgress;
     const refreshAllBtnHtml =
       accounts.length > 0
-        ? `<button class="c-btn-primary" data-m-acc-refresh-all="1" type="button" ${busy ? 'disabled' : ''} style="width:100%;height:38px;font-size:13px">${
-            prog ? `正在刷新全部额度 (${prog.current}/${prog.total})…` : '一键刷新所有账号额度'
-          }</button>`
+        ? `<div class="m-acc-refresh-row">
+            <button class="c-btn-primary" data-m-acc-refresh-all="1" type="button" ${busy ? 'disabled' : ''} style="flex:1;height:38px;font-size:13px">${
+              prog ? `正在刷新全部额度 (${prog.current}/${prog.total})…` : '一键刷新所有账号额度'
+            }</button>
+            ${prog ? `<button class="c-btn-sec m-acc-cancel-btn" data-m-acc-cancel-refresh="1" type="button" ${state.accountsCancelling ? 'disabled' : ''}>${state.accountsCancelling ? '停止中…' : '停止'}</button>` : ''}
+          </div>`
+        : '';
+
+    const sortRowHtml =
+      accounts.length >= 2
+        ? `<div class="m-acc-sort-row">
+            <span class="m-acc-sort-lbl">排序：</span>
+            <button class="m-acc-sort-pill${(state.accountsSort || 'default') === 'default' ? ' active' : ''}" data-m-acc-sort="default" type="button">默认</button>
+            <button class="m-acc-sort-pill${state.accountsSort === 'gemini_5h' ? ' active' : ''}" data-m-acc-sort="gemini_5h" type="button">Gemini 5H</button>
+            <button class="m-acc-sort-pill${state.accountsSort === 'claude_5h' ? ' active' : ''}" data-m-acc-sort="claude_5h" type="button">Claude 5H</button>
+          </div>`
         : '';
 
     const rtSectionHtml = state.mobileAccRtOpen
@@ -5330,8 +5393,8 @@
             <strong style="font-size:13px">🔑 使用 Refresh Token (RT) 登录</strong>
             <button class="d-link-btn" data-m-acc-toggle-rt="0" type="button">收起</button>
           </div>
-          <textarea id="m-acc-rt-input" rows="3" placeholder="粘贴 1//... 或 邮箱----1//..."></textarea>
-          <input class="s-input" id="m-acc-rt-label" type="text" placeholder="备注名称（可选，如：主号 / 备用号）" />
+          <textarea id="m-acc-rt-input" rows="3" placeholder="粘贴 1//... 或 邮箱----1//...">${esc(state.mobileAccRtDraftInput || '')}</textarea>
+          <input class="s-input" id="m-acc-rt-label" type="text" placeholder="备注名称（可选，如：主号 / 备用号）" value="${esc(state.mobileAccRtDraftLabel || '')}" />
           <button class="c-btn-primary" id="btn-m-acc-rt-submit" type="button" ${busy ? 'disabled' : ''} style="height:38px;font-size:13px">${busy ? '登录校验中…' : 'RT 登录并切换'}</button>
         </div>`
       : `<button class="c-btn-sec" data-m-acc-toggle-rt="1" type="button" style="width:100%;height:40px;font-size:13px">🔑 使用 Refresh Token (RT) 登录新账号</button>`;
@@ -5339,7 +5402,10 @@
     body.innerHTML = `<div class="m-acc-wrap">
       ${bannerHtml}
       ${refreshAllBtnHtml}
-      <div class="s-sec-title" style="margin-top:2px">已保存账号 (${accounts.length})</div>
+      <div class="m-acc-list-head">
+        <div class="s-sec-title" style="margin:0">已保存账号 (${accounts.length})</div>
+        ${sortRowHtml}
+      </div>
       <div style="display:flex;flex-direction:column;gap:8px">${listHtml}</div>
       ${rtSectionHtml}
     </div>`;
@@ -5394,6 +5460,54 @@
     }
   }
 
+  async function refreshSingleMobileAccountQuota(accountId, force = false) {
+    if (!accountId || state.accountsBusy) return;
+    state.accountsBusy = true;
+    renderDrawerAccountCard();
+    renderMobileAccountsModal();
+    try {
+      const res = await apiFetch('/api/accounts/refresh-one-quota', {
+        method: 'POST',
+        body: { accountId, force },
+        timeoutMs: 30000
+      });
+      if (res?.needConfirmRunning) {
+        state.accountsBusy = false;
+        renderDrawerAccountCard();
+        renderMobileAccountsModal();
+        const ok = await showConfirm('确认刷新该账号额度', res.error || '电脑端有任务正在运行，刷新非当前账号额度会短暂切换凭证，确定继续吗？', '继续刷新');
+        if (ok) await refreshSingleMobileAccountQuota(accountId, true);
+        return;
+      }
+      if (res?.state) state.accountsState = res.state;
+      if (res?.activeQuota && res.activeQuota.ok) {
+        state.quota = res.activeQuota;
+        renderDrawerQuota();
+      }
+      if (!res?.ok) {
+        showToast(res?.error || '刷新该账号额度失败', true);
+        return;
+      }
+      showToast(`已刷新「${mAccTitle(res.account)}」的实时额度`);
+    } catch (err) {
+      showToast(`刷新额度失败：${err.message}`, true);
+    } finally {
+      state.accountsBusy = false;
+      renderDrawerAccountCard();
+      renderMobileAccountsModal();
+      if ($('m-sheet')?.classList.contains('open') && state.sheetTab === 'status') renderSheetContent();
+    }
+  }
+
+  async function cancelRefreshAllMobileAccountQuotas() {
+    if (!state.accountsRefreshProgress || state.accountsCancelling) return;
+    state.accountsCancelling = true;
+    renderMobileAccountsModal();
+    try {
+      await apiFetch('/api/accounts/cancel-refresh-all', { method: 'POST', body: {}, timeoutMs: 8000 });
+    } catch {}
+  }
+
   async function refreshAllMobileAccountQuotas(force = false) {
     if (state.accountsBusy) return;
     const total = Array.isArray(state.accountsState?.accounts) ? state.accountsState.accounts.length : 0;
@@ -5402,6 +5516,7 @@
       return;
     }
     state.accountsBusy = true;
+    state.accountsCancelling = false;
     state.accountsRefreshProgress = { current: 0, total };
     renderDrawerAccountCard();
     renderMobileAccountsModal();
@@ -5413,6 +5528,7 @@
       });
       if (res?.needConfirmRunning) {
         state.accountsBusy = false;
+        state.accountsCancelling = false;
         state.accountsRefreshProgress = null;
         renderDrawerAccountCard();
         renderMobileAccountsModal();
@@ -5429,8 +5545,9 @@
         state.quota = res.activeQuota;
         renderDrawerQuota();
       }
-      const msg =
-        res.failed > 0
+      const msg = res.cancelled
+        ? `已停止刷新：已完成 ${res.completed}/${res.total} 个，已恢复原账号`
+        : res.failed > 0
           ? `全部额度刷新完成：成功 ${res.succeeded} 个，失败 ${res.failed} 个`
           : `已刷新全部 ${res.succeeded} 个账号的实时额度`;
       showToast(msg, res.failed > 0 && res.succeeded === 0);
@@ -5438,6 +5555,7 @@
       showToast(`刷新全部额度失败：${err.message}`, true);
     } finally {
       state.accountsBusy = false;
+      state.accountsCancelling = false;
       state.accountsRefreshProgress = null;
       renderDrawerAccountCard();
       renderMobileAccountsModal();
@@ -5466,11 +5584,13 @@
     }
   }
 
-  async function submitMobileRtLogin(force = false, verify = true) {
+  async function submitMobileRtLogin(force = false, verify = true, draft = null) {
     const inp = $('m-acc-rt-input');
     const lblInp = $('m-acc-rt-label');
-    const rawInput = String(inp?.value || '').trim();
-    const label = String(lblInp?.value || '').trim();
+    const rawInput = String(draft?.rawInput ?? inp?.value ?? state.mobileAccRtDraftInput ?? '').trim();
+    const label = String(draft?.label ?? lblInp?.value ?? state.mobileAccRtDraftLabel ?? '').trim();
+    state.mobileAccRtDraftInput = rawInput;
+    state.mobileAccRtDraftLabel = label;
     if (!rawInput) {
       showToast('请先粘贴有效的 Refresh Token', true);
       return;
@@ -5488,7 +5608,7 @@
         state.accountsBusy = false;
         renderMobileAccountsModal();
         const ok = await showConfirm('确认 RT 登录并切换', res.error || '电脑端有任务正在运行，确定继续切换吗？', '继续登录');
-        if (ok) await submitMobileRtLogin(true, verify);
+        if (ok) await submitMobileRtLogin(true, verify, { rawInput, label });
         return;
       }
       if (res?.state) state.accountsState = res.state;
@@ -5497,6 +5617,8 @@
         return;
       }
       state.mobileAccRtOpen = false;
+      state.mobileAccRtDraftInput = '';
+      state.mobileAccRtDraftLabel = '';
       if (res.quota && res.quota.ok) {
         state.quota = res.quota;
         renderDrawerQuota();
@@ -6980,8 +7102,104 @@
     }
   }
 
+  const M_EFFORT_META = {
+    max: { order: 0, label: 'Max', cn: '最高' },
+    xhigh: { order: 1, label: 'XHigh', cn: '极高' },
+    high: { order: 2, label: 'High', cn: '高' },
+    medium: { order: 3, label: 'Medium', cn: '中' },
+    low: { order: 4, label: 'Low', cn: '低' },
+    minimal: { order: 5, label: 'Minimal', cn: '极简' },
+    none: { order: 6, label: 'None', cn: '关闭' }
+  };
+
+  let mobileMainModelMap = new Map();
+
+  function parseMobileModelBaseAndEffort(m) {
+    const id = String(m?.id || '').trim();
+    const label = String(m?.label || id).trim();
+    const labelMatch = label.match(/^(.+?)\s*\((max|xhigh|high|medium|low|minimal|none)\)\s*$/i);
+    const idMatch = id.match(/^(.+?)-(max|xhigh|high|medium|low|minimal|none)$/i);
+    if (labelMatch) {
+      const effortKey = labelMatch[2].toLowerCase();
+      const meta = M_EFFORT_META[effortKey];
+      const baseName = labelMatch[1].trim();
+      const baseKey = idMatch ? idMatch[1].toLowerCase() : baseName.toLowerCase();
+      return { baseKey, baseName, effortKey, effortLabel: meta.label, effortCn: meta.cn, effortOrder: meta.order };
+    }
+    if (idMatch) {
+      const effortKey = idMatch[2].toLowerCase();
+      const meta = M_EFFORT_META[effortKey];
+      const baseName = label.replace(/\s*\([^)]+\)\s*$/, '').trim() || idMatch[1];
+      return { baseKey: idMatch[1].toLowerCase(), baseName, effortKey, effortLabel: meta.label, effortCn: meta.cn, effortOrder: meta.order };
+    }
+    return { baseKey: id.toLowerCase(), baseName: label, effortKey: '', effortLabel: '', effortCn: '', effortOrder: 99 };
+  }
+
+  function classifyMobileModelGroup(entry) {
+    const k = (entry.baseKey || '').toLowerCase();
+    const n = (entry.baseName || '').toLowerCase();
+    if (k.includes('orchestrator') || n.includes('orchestrator')) return 'Orchestrator 编排';
+    if (k.startsWith('gemini-4') || n.startsWith('gemini 4')) return 'Gemini 4';
+    if (k.includes('flash') || n.includes('flash')) return 'Gemini 3.8';
+    if (k.includes('claude') || n.includes('claude')) return 'Claude 5.5';
+    if (k.includes('gpt') || n.includes('gpt')) return 'GPT-OSS';
+    return '其他模型';
+  }
+
+  function groupMobileMainModels(models, query = '', activeId = '', favSet = new Set()) {
+    const q = String(query || '').trim().toLowerCase();
+    const byBase = new Map();
+    for (const m of models || []) {
+      if (!m || !m.id) continue;
+      const parsed = parseMobileModelBaseAndEffort(m);
+      if (!byBase.has(parsed.baseKey)) {
+        byBase.set(parsed.baseKey, { baseKey: parsed.baseKey, baseName: parsed.baseName, variants: [] });
+      }
+      byBase.get(parsed.baseKey).variants.push({
+        id: m.id,
+        label: m.label || m.id,
+        effortKey: parsed.effortKey,
+        effortLabel: parsed.effortLabel,
+        effortCn: parsed.effortCn,
+        effortOrder: parsed.effortOrder
+      });
+    }
+    const entries = [];
+    for (const entry of byBase.values()) {
+      entry.variants.sort((a, b) => a.effortOrder - b.effortOrder);
+      if (q) {
+        const hitBase = entry.baseName.toLowerCase().includes(q) || entry.baseKey.includes(q);
+        const hitVar = entry.variants.some(
+          (v) =>
+            v.id.toLowerCase().includes(q) ||
+            v.label.toLowerCase().includes(q) ||
+            v.effortLabel.toLowerCase().includes(q) ||
+            (v.effortCn && v.effortCn.includes(q))
+        );
+        if (!hitBase && !hitVar) continue;
+      }
+      entry.activeVariant = entry.variants.find((v) => v.id === activeId) || null;
+      entry.isFav = entry.variants.some((v) => favSet.has(v.id));
+      entry.defaultVariant =
+        entry.activeVariant ||
+        entry.variants.find((v) => favSet.has(v.id)) ||
+        entry.variants.find((v) => v.effortKey === 'high') ||
+        entry.variants.find((v) => v.effortKey === 'xhigh') ||
+        entry.variants.find((v) => v.effortKey === 'medium') ||
+        entry.variants[0];
+      entries.push(entry);
+    }
+    return entries;
+  }
+
   async function selectActiveModel(modelId) {
     if (!modelId) return;
+    const hasEmbedded = Boolean(parseMobileModelBaseAndEffort({ id: modelId, label: modelLabel(modelId) }).effortKey);
+    const settingsPatch = { model: modelId };
+    if (hasEmbedded && state.settings.effort) {
+      state.settings.effort = '';
+      settingsPatch.effort = '';
+    }
     if (state.activeConv) state.activeConv.model = modelId;
     state.settings.model = modelId;
     updateRunningIndicators();
@@ -6990,7 +7208,7 @@
       renderSheetContent(true);
     }
     updateOrchestrationUI();
-    const tasks = [apiFetch('/api/settings', { method: 'POST', body: { model: modelId } }).catch(() => {})];
+    const tasks = [apiFetch('/api/settings', { method: 'POST', body: settingsPatch }).catch(() => {})];
     if (state.activeConv?.id) {
       tasks.push(
         apiFetch(`/api/conversations/${encodeURIComponent(state.activeConv.id)}`, {
@@ -7003,12 +7221,17 @@
     showToast(`已切换模型：${modelLabel(modelId)}`);
   }
 
-  async function toggleFavoriteModel(modelId) {
-    const cur = Array.isArray(state.settings.favoriteModels) ? [...state.settings.favoriteModels] : [];
-    const idx = cur.indexOf(modelId);
-    if (idx >= 0) cur.splice(idx, 1);
-    else cur.unshift(modelId);
-    state.settings.favoriteModels = cur.slice(0, 12);
+  async function toggleFavoriteMainModel(baseKey) {
+    const entry = mobileMainModelMap.get(baseKey);
+    if (!entry) return;
+    const cur = new Set(Array.isArray(state.settings.favoriteModels) ? state.settings.favoriteModels : []);
+    const hasAny = entry.variants.some((v) => cur.has(v.id));
+    if (hasAny) {
+      for (const v of entry.variants) cur.delete(v.id);
+    } else if (entry.defaultVariant?.id) {
+      cur.add(entry.defaultVariant.id);
+    }
+    state.settings.favoriteModels = Array.from(cur).slice(0, 12);
     renderModelPickerList();
     await apiFetch('/api/settings', { method: 'POST', body: { favoriteModels: state.settings.favoriteModels } }).catch(() => {});
   }
@@ -7016,6 +7239,7 @@
   function openModelPicker(mode = 'main') {
     state.modelPickerMode = mode === 'worker' ? 'worker' : 'main';
     state.modelSearch = '';
+    state.modelPickerExpandedBase = '';
     const inp = $('m-model-search');
     if (inp) inp.value = '';
     const titleEl = $('m-model-modal')?.querySelector('.m-modal-title');
@@ -7030,6 +7254,7 @@
   }
 
   function closeModelPicker() {
+    state.modelPickerExpandedBase = '';
     $('m-model-modal').style.display = 'none';
   }
 
@@ -7046,27 +7271,62 @@
       baseModels.unshift({ id: activeModel, label: modelLabel(activeModel) });
     }
     const q = (state.modelSearch || '').trim().toLowerCase();
-    const filtered = q
-      ? baseModels.filter((m) => `${m.label || ''} ${m.id || ''}`.toLowerCase().includes(q))
-      : baseModels;
+    const entries = groupMobileMainModels(baseModels, q, activeModel, favs);
+    mobileMainModelMap = new Map(entries.map((e) => [e.baseKey, e]));
 
     const sub = $('m-model-sub');
     if (sub) {
       sub.textContent = isWorker
-        ? `当前 Worker：${activeModel ? modelLabel(activeModel) : '跟随主模型'} · 共 ${baseModels.length} 个`
-        : `当前主模型：${modelLabel(activeModel)} · 共 ${baseModels.length} 个`;
+        ? `当前 Worker：${activeModel ? modelLabel(activeModel) : '跟随主模型'} · ${entries.length} 个主模型`
+        : `当前主模型：${modelLabel(activeModel)} · ${entries.length} 个主模型（点击选思考强度）`;
     }
 
-    const renderRow = (m) => {
-      const isAct = m.id === activeModel;
-      const isFav = favs.has(m.id);
-      return `<div class="m-model-item${isAct ? ' active' : ''}" data-pick-model="${esc(m.id)}">
-        <div class="m-model-main">
-          <div class="m-model-name">${isAct ? '✓ ' : ''}${esc(m.label || m.id)}</div>
-          <div class="m-model-id">${esc(m.id)}</div>
+    const renderEntry = (entry) => {
+      const hasMulti = entry.variants.length > 1;
+      const isAct = Boolean(entry.activeVariant);
+      const isExp = hasMulti && state.modelPickerExpandedBase === entry.baseKey;
+      const actionAttr = hasMulti
+        ? `data-expand-model-base="${esc(entry.baseKey)}"`
+        : `data-pick-model="${esc(entry.variants[0].id)}"`;
+      const activeBadge = isAct && entry.activeVariant.effortLabel
+        ? `<span class="m-model-eff-tag">${esc(entry.activeVariant.effortLabel)}</span>`
+        : '';
+      const subTxt = hasMulti
+        ? entry.variants.map((v) => v.effortLabel || v.label).join(' · ')
+        : entry.variants[0].id;
+      const chevHtml = hasMulti
+        ? `<span class="m-model-chev${isExp ? ' open' : ''}">›</span>`
+        : '';
+      const effortPanel = isExp
+        ? `<div class="m-model-efforts">
+            <div class="m-model-efforts-lbl">选择思考强度以切换：</div>
+            <div class="m-model-effort-chips">
+              ${entry.variants
+                .map((v) => {
+                  const sel = v.id === activeModel;
+                  return `<button type="button" class="m-model-effort-chip${sel ? ' active' : ''}" data-pick-model="${esc(v.id)}">
+                    <span>${sel ? '✓ ' : ''}${esc(v.effortLabel || v.label)}</span>
+                    ${v.effortCn ? `<span class="m-model-effort-cn">${esc(v.effortCn)}</span>` : ''}
+                  </button>`;
+                })
+                .join('')}
+            </div>
+          </div>`
+        : '';
+      return `<div class="m-model-card${isAct ? ' active' : ''}${isExp ? ' expanded' : ''}">
+        <div class="m-model-item${isAct ? ' active' : ''}" ${actionAttr}>
+          <div class="m-model-main">
+            <div class="m-model-name-row">
+              <span class="m-model-name">${isAct ? '✓ ' : ''}${esc(entry.baseName)}</span>
+              ${activeBadge}
+            </div>
+            <div class="m-model-id">${esc(subTxt)}</div>
+          </div>
+          <span class="m-model-badge">${fmtNum(modelCtxLimit(entry.defaultVariant.id))}</span>
+          <button class="m-model-star${entry.isFav ? ' fav' : ''}" data-fav-base="${esc(entry.baseKey)}" type="button" title="收藏置顶">${entry.isFav ? '★' : '☆'}</button>
+          ${chevHtml}
         </div>
-        <span class="m-model-badge">${fmtNum(modelCtxLimit(m.id))}</span>
-        <button class="m-model-star${isFav ? ' fav' : ''}" data-fav-model="${esc(m.id)}" type="button" title="收藏置顶">${isFav ? '★' : '☆'}</button>
+        ${effortPanel}
       </div>`;
     };
 
@@ -7081,22 +7341,32 @@
           <span class="m-model-badge">默认</span>
         </div>`;
       }
-      const hydroList = filtered.filter((m) => /hydrogen/i.test(m.id));
-      const restList = filtered.filter((m) => !/hydrogen/i.test(m.id));
+      const hydroList = entries.filter((e) => /hydrogen/i.test(e.baseKey));
+      const restList = entries.filter((e) => !/hydrogen/i.test(e.baseKey));
       if (hydroList.length > 0) {
-        html += `<div class="m-model-sec">⚡ 推荐执行模型 · Hydrogen (${hydroList.length})</div>${hydroList.map(renderRow).join('')}`;
+        html += `<div class="m-model-sec">⚡ 推荐执行模型 · Hydrogen (${hydroList.length})</div>${hydroList.map(renderEntry).join('')}`;
       }
       if (restList.length > 0) {
-        html += `<div class="m-model-sec">其他可用模型 (${restList.length})</div>${restList.map(renderRow).join('')}`;
+        html += `<div class="m-model-sec">其他可用模型 (${restList.length})</div>${restList.map(renderEntry).join('')}`;
       }
     } else {
-      const favList = filtered.filter((m) => favs.has(m.id));
-      const otherList = filtered.filter((m) => !favs.has(m.id));
-      if (favList.length > 0) {
-        html += `<div class="m-model-sec">⭐ 常用收藏 (${favList.length})</div>${favList.map(renderRow).join('')}`;
+      const groups = new Map();
+      const shownFavs = new Set();
+      if (!q) {
+        const favList = entries.filter((e) => e.isFav);
+        if (favList.length > 0) {
+          groups.set(`⭐ 常用收藏 (${favList.length})`, favList);
+          for (const f of favList) shownFavs.add(f.baseKey);
+        }
       }
-      if (otherList.length > 0) {
-        html += `<div class="m-model-sec">全部可用模型 (${otherList.length})</div>${otherList.map(renderRow).join('')}`;
+      for (const entry of entries) {
+        if (shownFavs.has(entry.baseKey)) continue;
+        const fam = classifyMobileModelGroup(entry);
+        if (!groups.has(fam)) groups.set(fam, []);
+        groups.get(fam).push(entry);
+      }
+      for (const [gName, items] of groups.entries()) {
+        html += `<div class="m-model-sec">${esc(gName)}</div>${items.map(renderEntry).join('')}`;
       }
     }
     if (!html) {
@@ -8221,10 +8491,17 @@
       renderModelPickerList();
     });
     $('m-model-list').onclick = async (e) => {
-      const favBtn = e.target.closest('[data-fav-model]');
-      if (favBtn) {
+      const favBaseBtn = e.target.closest('[data-fav-base]');
+      if (favBaseBtn) {
         e.stopPropagation();
-        toggleFavoriteModel(favBtn.dataset.favModel);
+        toggleFavoriteMainModel(favBaseBtn.dataset.favBase);
+        return;
+      }
+      const expandRow = e.target.closest('[data-expand-model-base]');
+      if (expandRow) {
+        const baseKey = expandRow.dataset.expandModelBase || '';
+        state.modelPickerExpandedBase = state.modelPickerExpandedBase === baseKey ? '' : baseKey;
+        renderModelPickerList();
         return;
       }
       const row = e.target.closest('[data-pick-model]');
@@ -8451,9 +8728,31 @@
     });
     $('btn-m-close-acc')?.addEventListener('click', closeMobileAccountsModal);
     $('btn-m-acc-refresh')?.addEventListener('click', () => refreshMobileAccounts(false));
+    $('m-acc-body')?.addEventListener('input', (e) => {
+      if (e.target.id === 'm-acc-rt-input') {
+        state.mobileAccRtDraftInput = e.target.value;
+      } else if (e.target.id === 'm-acc-rt-label') {
+        state.mobileAccRtDraftLabel = e.target.value;
+      }
+    });
     $('m-acc-body')?.addEventListener('click', async (e) => {
+      const sortBtn = e.target.closest('[data-m-acc-sort]');
+      if (sortBtn) {
+        state.accountsSort = sortBtn.dataset.mAccSort || 'default';
+        renderMobileAccountsModal();
+        return;
+      }
+      if (e.target.closest('[data-m-acc-cancel-refresh]')) {
+        await cancelRefreshAllMobileAccountQuotas();
+        return;
+      }
       if (e.target.closest('[data-m-acc-refresh-all]')) {
         await refreshAllMobileAccountQuotas(false);
+        return;
+      }
+      const refreshOneBtn = e.target.closest('[data-m-acc-refresh-one]');
+      if (refreshOneBtn) {
+        await refreshSingleMobileAccountQuota(refreshOneBtn.dataset.mAccRefreshOne, false);
         return;
       }
       const swBtn = e.target.closest('[data-m-acc-switch]');

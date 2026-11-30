@@ -151,8 +151,10 @@ renderer.code = function ({ text, lang }) {
 
 renderer.link = function ({ href, title, tokens }) {
   const text = this.parser.parseInline(tokens);
-  const safeHref = escapeHtml(sanitizeHref(href));
-  const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
+  const cleanHref = sanitizeHref(href);
+  const safeHref = escapeHtml(cleanHref);
+  const effectiveTitle = title || (/^file:\/\//i.test(cleanHref) ? '点击在文件夹中定位 · Alt+点击应用内快速预览' : '');
+  const titleAttr = effectiveTitle ? ` title="${escapeHtml(effectiveTitle)}"` : '';
   return `<a href="${safeHref}"${titleAttr} class="md-link" target="_blank" rel="noopener noreferrer">${text}</a>`;
 };
 
@@ -696,6 +698,17 @@ ipcMain.handle('accounts:logout', async (_e, opts) => {
   return res;
 });
 
+ipcMain.handle('accounts:refresh-one-quota', async (_e, payload) => {
+  const p = payload && typeof payload === 'object' ? payload : { accountId: payload };
+  const res = await getAccountManager().refreshAccountQuota(p.accountId, {
+    force: Boolean(p.force)
+  });
+  if (res?.state) {
+    broadcastAccountsStateToMobile(res.state, res.activeQuota || null);
+  }
+  return res;
+});
+
 ipcMain.handle('accounts:refresh-all-quotas', async (_e, opts) => {
   const p = opts && typeof opts === 'object' ? opts : {};
   const res = await getAccountManager().refreshAllQuotas({
@@ -713,6 +726,10 @@ ipcMain.handle('accounts:refresh-all-quotas', async (_e, opts) => {
     broadcastAccountsStateToMobile(res.state, res.activeQuota || null);
   }
   return res;
+});
+
+ipcMain.handle('accounts:cancel-refresh-all', () => {
+  return getAccountManager().cancelRefreshAllQuotas();
 });
 
 ipcMain.handle('accounts:copy-rt', (_e, accountId) => {
@@ -1090,6 +1107,14 @@ ipcMain.handle('history:push-prompt', (_e, text) => {
 
 // Chat streaming
 ipcMain.handle('chat:send', (_e, payload) => {
+  if (accountManager && accountManager.isSwappingCredentials()) {
+    return {
+      ok: false,
+      conflict: true,
+      credentialSwapping: true,
+      error: '正在切换账号或刷新全部账号额度，请等待凭证恢复后再发送'
+    };
+  }
   const settings = storage.getSettings();
   const { runId, convId, prompt, conversationId, model, cwd, mode, effort, skipPermissions, sandbox, addDirs } = payload;
   if (convId) activeDesktopConvId = convId;
@@ -1433,6 +1458,13 @@ ipcMain.handle('sidechat:get', (_e, scopeId) => {
 });
 
 ipcMain.handle('sidechat:send', (_e, payload) => {
+  if (accountManager && accountManager.isSwappingCredentials()) {
+    return {
+      ok: false,
+      busy: true,
+      error: '正在切换账号或刷新全部账号额度，请稍候再发送'
+    };
+  }
   return sideChatManager.send({ ...(payload || {}), origin: 'desktop' });
 });
 

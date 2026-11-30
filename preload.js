@@ -45,7 +45,10 @@ contextBridge.exposeInMainWorld('antigravityAPI', {
   updateAccountMeta: (accountId, patch) => ipcRenderer.invoke('accounts:update', { accountId, patch }),
   deleteAccount: (accountId) => ipcRenderer.invoke('accounts:delete', accountId),
   logoutCurrentAccount: (opts) => ipcRenderer.invoke('accounts:logout', opts),
+  refreshAccountQuota: (accountId, opts) =>
+    ipcRenderer.invoke('accounts:refresh-one-quota', typeof accountId === 'object' && accountId !== null ? accountId : { accountId, ...(opts || {}) }),
   refreshAllAccountQuotas: (opts) => ipcRenderer.invoke('accounts:refresh-all-quotas', opts),
+  cancelRefreshAllAccountQuotas: () => ipcRenderer.invoke('accounts:cancel-refresh-all'),
   onAccountsRefreshProgress: (cb) => {
     const listener = (_e, data) => cb(data);
     ipcRenderer.on('accounts:refresh-progress', listener);

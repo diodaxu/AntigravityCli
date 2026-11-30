@@ -568,7 +568,7 @@
       const link = e.target.closest('a.md-link');
       if (link) {
         e.preventDefault();
-        AG.openMarkdownLink(link.getAttribute('href') || '');
+        AG.openMarkdownLink(link.getAttribute('href') || '', { preview: e.altKey });
       }
     });
 

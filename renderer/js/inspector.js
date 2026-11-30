@@ -1389,6 +1389,11 @@
     const convId = AG.state.activeConv?.id || '';
     const res = await AG.api.previewFile(filePath, { convId });
     if (!res || !res.ok) {
+      if (opts?.fallbackShowInFolder && res?.forbidden) {
+        const ok = await AG.api.showInFolder(filePath);
+        AG.showToast(ok ? '该文件在工作区外，已在资源管理器中定位' : (res?.error || '无法预览该文件'));
+        return;
+      }
       AG.showToast(res?.error || '无法预览该文件', 'error');
       return;
     }

@@ -32,16 +32,16 @@ foreach ($u in $UnityAndroidCandidates) { $SdkCandidates += (Join-Path $u 'SDK')
 $SdkRoot = $SdkCandidates | Where-Object { $_ -and (Test-Path (Join-Path $_ 'platforms\android-34\android.jar')) } | Select-Object -First 1
 if (-not $SdkRoot) { throw 'Android SDK (android-34) not found. Set ANDROID_HOME or install Android SDK API 34.' }
 
-$PreferredBuildTools = Join-Path $SdkRoot 'build-tools\34.0.0'
-$BuildTools = if (Test-Path (Join-Path $PreferredBuildTools 'apksigner.bat')) {
-  $PreferredBuildTools
-} else {
-  Get-ChildItem -Path (Join-Path $SdkRoot 'build-tools') -Directory -ErrorAction SilentlyContinue |
-    Sort-Object Name -Descending |
-    Where-Object { (Test-Path (Join-Path $_.FullName 'aapt2.exe')) -and (Test-Path (Join-Path $_.FullName 'apksigner.bat')) } |
-    Select-Object -First 1 -ExpandProperty FullName
-}
-if (-not $BuildTools) { throw "Android SDK build-tools (with aapt2.exe & apksigner.bat) not found under $SdkRoot\build-tools" }
+$BuildTools = Get-ChildItem -Path (Join-Path $SdkRoot 'build-tools') -Directory -ErrorAction SilentlyContinue |
+  Where-Object {
+    (Test-Path (Join-Path $_.FullName 'aapt2.exe')) -and
+    (Test-Path (Join-Path $_.FullName 'd8.bat')) -and
+    (Test-Path (Join-Path $_.FullName 'apksigner.bat'))
+  } |
+  Sort-Object -Property @{ Expression = { try { [version]($_.Name -replace '[^0-9.].*$', '') } catch { [version]'0.0.0' } } } -Descending |
+  Select-Object -First 1 -ExpandProperty FullName
+if (-not $BuildTools) { throw "Android SDK build-tools (with aapt2.exe, d8.bat & apksigner.bat) not found under $SdkRoot\build-tools" }
+Write-Host "      Using Android build-tools: $BuildTools"
 $AndroidJar = Join-Path $SdkRoot 'platforms\android-34\android.jar'
 
 $env:JAVA_HOME = Split-Path -Parent $JdkBin
@@ -68,10 +68,29 @@ $ms.Dispose(); $sha.Dispose()
 [System.IO.File]::WriteAllText((Join-Path $AssetsRoot 'bundled-web-hash.txt'), $hashHex, [System.Text.UTF8Encoding]::new($false))
 Write-Host "      Embedded bundled-web-hash.txt = $hashHex"
 
-# Generate crisp 192x192 PNG launcher icon if missing (using .NET System.Drawing)
+# Sync crisp 192x192 PNG launcher icon from Desktop HD assets/icon.png (fallback to vector draw if missing)
 $IconDir = Join-Path $ScriptDir 'res\mipmap-xxhdpi'
 $IconPng = Join-Path $IconDir 'ic_launcher.png'
-if (-not (Test-Path $IconPng)) {
+$DesktopIconPng = Join-Path $RepoRoot 'assets\icon.png'
+if (Test-Path $DesktopIconPng) {
+  $needSync = (-not (Test-Path $IconPng)) -or ((Get-Item $DesktopIconPng).LastWriteTimeUtc -gt (Get-Item $IconPng).LastWriteTimeUtc)
+  if ($needSync) {
+    New-Item -ItemType Directory -Force -Path $IconDir | Out-Null
+    Add-Type -AssemblyName System.Drawing
+    $srcImg = [System.Drawing.Image]::FromFile($DesktopIconPng)
+    $bmp = New-Object System.Drawing.Bitmap(192, 192, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+    $g.Clear([System.Drawing.Color]::Transparent)
+    $g.DrawImage($srcImg, 0, 0, 192, 192)
+    $bmp.Save($IconPng, [System.Drawing.Imaging.ImageFormat]::Png)
+    $g.Dispose(); $bmp.Dispose(); $srcImg.Dispose()
+    Write-Host "      Synced HD launcher icon from assets/icon.png -> res/mipmap-xxhdpi/ic_launcher.png"
+  }
+} elseif (-not (Test-Path $IconPng)) {
   New-Item -ItemType Directory -Force -Path $IconDir | Out-Null
   Add-Type -AssemblyName System.Drawing
   $bmp = New-Object System.Drawing.Bitmap(192, 192)

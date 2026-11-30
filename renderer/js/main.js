@@ -321,8 +321,13 @@
         // Drop optimistic duplicate bubble pair cleanly so no stuck streaming bubble remains
         const aIdx = conv.messages.indexOf(assistantMsg);
         const uIdx = aIdx > 0 && conv.messages[aIdx - 1]?.role === 'user' ? aIdx - 1 : -1;
+        const droppedUserText = uIdx >= 0 ? conv.messages[uIdx]?.text : '';
         if (uIdx >= 0) conv.messages.splice(uIdx, 2);
         else if (aIdx >= 0) conv.messages.splice(aIdx, 1);
+        if (sendRes.credentialSwapping && droppedUserText && !AG.els.promptInput.value.trim()) {
+          AG.els.promptInput.value = droppedUserText;
+          AG.autoResizeTextarea();
+        }
         AG.showToast(sendRes.error || '当前对话已有正在运行的任务，请稍候或排队发送', 'error');
         if (AG.state.activeConv?.id === conv.id) {
           AG.updateComposerControls();
@@ -408,6 +413,10 @@
   };
 
   AG.sendPrompt = async function sendPrompt(overrideText, opts = {}) {
+    if (AG.state.accountsBusy) {
+      AG.showToast('正在切换账号或刷新账号额度，请等待完成后再发送', 'error');
+      return;
+    }
     if (!AG.state.activeConv) {
       AG.createNewChat();
     }
@@ -1569,6 +1578,15 @@
     // Bottom-Left Quota Card & Popover events
     AG.els.quotaCard.addEventListener('click', (e) => {
       if (e.target.closest('#btn-refresh-quota')) return;
+      const quickSw = e.target.closest('[data-quota-quick-switch]');
+      if (quickSw) {
+        e.stopPropagation();
+        const targetId = quickSw.dataset.quotaQuickSwitch;
+        if (targetId && typeof AG.switchToAccount === 'function') {
+          AG.switchToAccount(targetId);
+        }
+        return;
+      }
       e.stopPropagation();
       AG.toggleQuotaPopover();
     });
@@ -2261,7 +2279,7 @@
       const link = e.target.closest('a.md-link');
       if (link) {
         e.preventDefault();
-        AG.openMarkdownLink(link.getAttribute('href') || '');
+        AG.openMarkdownLink(link.getAttribute('href') || '', { preview: e.altKey });
       }
     });
 
@@ -2680,7 +2698,7 @@
       const link = e.target.closest('a.md-link');
       if (link) {
         e.preventDefault();
-        AG.openMarkdownLink(link.getAttribute('href') || '');
+        AG.openMarkdownLink(link.getAttribute('href') || '', { preview: e.altKey });
       }
     });
 

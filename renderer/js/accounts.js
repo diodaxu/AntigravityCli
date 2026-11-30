@@ -49,35 +49,102 @@
     return m || '个人版';
   }
 
+  function formatQuotaGroupShortName(rawName) {
+    const s = String(rawName || '').trim();
+    if (/gemini/i.test(s)) return 'Gemini';
+    if (/claude/i.test(s)) return 'Claude';
+    if (/gpt/i.test(s)) return 'GPT';
+    return s.replace(/\s*(quota|配额)\s*$/i, '').trim().slice(0, 12) || '模型';
+  }
+
   function extractQuotaSummary(quota) {
     if (!quota || !quota.ok || !Array.isArray(quota.groups) || quota.groups.length === 0) return null;
-    const gemGroup = quota.groups.find((g) => /gemini/i.test(g.name || '')) || quota.groups[0];
-    const claudeGroup = quota.groups.find((g) => /claude|gpt/i.test(g.name || '')) || null;
-    const bucketOf = (group, win) => {
-      const b = group?.buckets?.find((x) => x.window === win);
+    const toBucket = (b) => {
       if (!b || typeof b.remaining_fraction !== 'number') return null;
       return {
         pct: Math.max(0, Math.min(100, Math.round(b.remaining_fraction * 100))),
-        resetTime: b.reset_time || ''
+        resetTime: b.reset_time || '',
+        window: b.window || '',
+        name: b.name || ''
       };
     };
-    const g5 = bucketOf(gemGroup, '5h');
-    const gW = bucketOf(gemGroup, 'weekly');
-    const c5 = claudeGroup ? bucketOf(claudeGroup, '5h') : null;
-    const cW = claudeGroup ? bucketOf(claudeGroup, 'weekly') : null;
+    const groups = quota.groups.map((g) => {
+      const rawName = String(g?.name || '').trim() || '模型';
+      const fullName = rawName.replace(/\s*(quota|配额)\s*$/i, '').trim() || rawName;
+      const shortName = formatQuotaGroupShortName(rawName);
+      const kind = /claude|gpt/i.test(rawName) ? 'claude' : 'gemini';
+      const buckets = Array.isArray(g?.buckets) ? g.buckets : [];
+      const b5h = toBucket(buckets.find((x) => x.window === '5h'));
+      const bWk = toBucket(buckets.find((x) => x.window === 'weekly'));
+      const extraBuckets = buckets
+        .filter((x) => x && x.window !== '5h' && x.window !== 'weekly')
+        .map(toBucket)
+        .filter(Boolean);
+      return { kind, rawName, fullName, shortName, b5h, bWk, extraBuckets };
+    });
+    const gemGroup = groups.find((g) => /gemini/i.test(g.rawName)) || groups[0];
+    const claudeGroup = groups.find((g) => /claude|gpt/i.test(g.rawName)) || null;
     return {
-      gem5h: g5 ? g5.pct : null,
-      gemWk: gW ? gW.pct : null,
-      gem5hReset: g5?.resetTime || '',
-      gemWkReset: gW?.resetTime || '',
-      claude5h: c5 ? c5.pct : null,
-      claudeWk: cW ? cW.pct : null,
-      claude5hReset: c5?.resetTime || '',
-      claudeWkReset: cW?.resetTime || '',
+      groups,
+      gem5h: gemGroup?.b5h ? gemGroup.b5h.pct : null,
+      gemWk: gemGroup?.bWk ? gemGroup.bWk.pct : null,
+      claude5h: claudeGroup?.b5h ? claudeGroup.b5h.pct : null,
+      claudeWk: claudeGroup?.bWk ? claudeGroup.bWk.pct : null,
       credits: quota.credits ? Number(quota.credits.remaining || 0) : null,
       fetchedAt: quota.fetchedAt || 0
     };
   }
+
+  function sortAccountsForDisplay(accounts, sortMode) {
+    if (!Array.isArray(accounts) || sortMode === 'default') return accounts;
+    const scoreOf = (a) => {
+      const qs = extractQuotaSummary(a.quota);
+      if (!qs) return { primary: -1, secondary: -1 };
+      if (sortMode === 'claude_5h') {
+        return {
+          primary: qs.claude5h !== null ? qs.claude5h : -1,
+          secondary: qs.claudeWk !== null ? qs.claudeWk : -1
+        };
+      }
+      return {
+        primary: qs.gem5h !== null ? qs.gem5h : -1,
+        secondary: qs.gemWk !== null ? qs.gemWk : -1
+      };
+    };
+    return accounts.slice().sort((a, b) => {
+      const sa = scoreOf(a);
+      const sb = scoreOf(b);
+      if (sb.primary !== sa.primary) return sb.primary - sa.primary;
+      if (sb.secondary !== sa.secondary) return sb.secondary - sa.secondary;
+      return (b.isActive ? 1 : 0) - (a.isActive ? 1 : 0);
+    });
+  }
+
+  AG.findBestBackupAccountForModel = function findBestBackupAccountForModel(modelId) {
+    const accounts = Array.isArray(AG.state.accountsState?.accounts) ? AG.state.accountsState.accounts : [];
+    const want3p = /claude|gpt/i.test(String(modelId || ''));
+    let best = null;
+    for (const a of accounts) {
+      if (!a || a.isActive || a.status === 'error') continue;
+      const qs = extractQuotaSummary(a.quota);
+      if (!qs) continue;
+      const pct5h = want3p ? qs.claude5h : qs.gem5h;
+      const pctWk = want3p ? qs.claudeWk : qs.gemWk;
+      if (pct5h === null || pct5h < 20) continue;
+      if (pctWk !== null && pctWk <= 0) continue;
+      const effectivePct = pctWk !== null ? Math.min(pct5h, pctWk) : pct5h;
+      if (effectivePct < 20) continue;
+      if (!best || effectivePct > best.pct || (effectivePct === best.pct && pct5h > best.pct5h)) {
+        best = {
+          id: a.id,
+          title: getDisplayTitle(a),
+          pct: effectivePct,
+          pct5h
+        };
+      }
+    }
+    return best;
+  };
 
   const GEMINI_SPARK_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M12 2C12 7.5 7.5 12 2 12H12V2Z" fill="#ea4335"/><path d="M12 2C12 7.5 16.5 12 22 12H12V2Z" fill="#fbbc05"/><path d="M12 22C12 16.5 16.5 12 22 12H12V22Z" fill="#34a853"/><path d="M12 22C12 16.5 7.5 12 2 12H12V22Z" fill="#4285f4"/></svg>';
   const CLAUDE_SPARK_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg>';
@@ -126,13 +193,49 @@
   }
 
   function renderAccountQuotaCards(qs, { compact = false, showFoot = false } = {}) {
-    if (!qs) return '';
-    const cards = [
-      renderQuotaPillCard({ kind: 'gemini', label: compact ? 'Gemini 5H' : 'Gemini 4 / 3.8 5H', pct: qs.gem5h, resetIso: qs.gem5hReset, windowType: '5h', compact }),
-      renderQuotaPillCard({ kind: 'claude', label: compact ? 'Claude 5H' : 'Claude 5.5 / GPT 5H', pct: qs.claude5h, resetIso: qs.claude5hReset, windowType: '5h', compact }),
-      renderQuotaPillCard({ kind: 'gemini', label: 'Gemini 周配额', pct: qs.gemWk, resetIso: qs.gemWkReset, windowType: 'weekly', compact }),
-      renderQuotaPillCard({ kind: 'claude', label: 'Claude 周配额', pct: qs.claudeWk, resetIso: qs.claudeWkReset, windowType: 'weekly', compact })
-    ].filter(Boolean);
+    if (!qs || !Array.isArray(qs.groups) || qs.groups.length === 0) return '';
+    const cards5h = [];
+    const cardsWk = [];
+    const cardsExtra = [];
+    for (const g of qs.groups) {
+      if (g.b5h) {
+        cards5h.push(
+          renderQuotaPillCard({
+            kind: g.kind,
+            label: compact ? `${g.shortName} 5H` : `${g.fullName} 5H`,
+            pct: g.b5h.pct,
+            resetIso: g.b5h.resetTime,
+            windowType: '5h',
+            compact
+          })
+        );
+      }
+      if (g.bWk) {
+        cardsWk.push(
+          renderQuotaPillCard({
+            kind: g.kind,
+            label: `${g.shortName} 周配额`,
+            pct: g.bWk.pct,
+            resetIso: g.bWk.resetTime,
+            windowType: 'weekly',
+            compact
+          })
+        );
+      }
+      for (const eb of g.extraBuckets || []) {
+        cardsExtra.push(
+          renderQuotaPillCard({
+            kind: g.kind,
+            label: compact ? `${g.shortName} ${eb.window || eb.name || ''}`.trim() : `${g.fullName} ${eb.name || eb.window || ''}`.trim(),
+            pct: eb.pct,
+            resetIso: eb.resetTime,
+            windowType: '5h',
+            compact
+          })
+        );
+      }
+    }
+    const cards = [...cards5h, ...cardsWk, ...cardsExtra].filter(Boolean);
     if (cards.length === 0) return '';
     let footHtml = '';
     if (showFoot) {
@@ -280,11 +383,15 @@
     }
 
     const refreshLabel = prog ? `刷新中 ${prog.current}/${prog.total}` : '刷新全部额度';
+    const cancelPopBtn = prog
+      ? `<button type="button" class="popover-link-btn danger-text" data-acc-pop-cancel-refresh="1" ${AG.state.accountsCancelling ? 'disabled' : ''}>${AG.state.accountsCancelling ? '停止中…' : '停止'}</button>`
+      : '';
     AG.els.accountPopover.innerHTML = `
       <div class="qp-head">
         <span>账号切换</span>
         <div style="display:flex;align-items:center;gap:8px">
           ${accounts.length > 0 ? `<button type="button" class="popover-link-btn" data-acc-pop-refresh-all="1" ${busy ? 'disabled' : ''}>${AG.escapeHtml(refreshLabel)}</button>` : ''}
+          ${cancelPopBtn}
           ${accounts.length > 0 || cur?.loggedIn ? `<button type="button" class="popover-link-btn" data-acc-pop-export="1" ${busy ? 'disabled' : ''}>导出(含RT)</button>` : ''}
           <button type="button" class="popover-link-btn" data-acc-pop-manage="list">管理全部</button>
         </div>
@@ -347,12 +454,22 @@
     if (AG.els.accTabCount) {
       AG.els.accTabCount.textContent = String(accounts.length);
     }
+    if (AG.els.accSortSelect) {
+      AG.els.accSortSelect.style.display = accounts.length >= 2 ? 'inline-block' : 'none';
+      AG.els.accSortSelect.value = AG.state.accountsSort || 'default';
+    }
     if (AG.els.btnAccRefreshAllQuota) {
       const prog = AG.state.accountsRefreshProgress;
       AG.els.btnAccRefreshAllQuota.disabled = accounts.length === 0 || busy;
       AG.els.btnAccRefreshAllQuota.textContent = prog
         ? `刷新中 (${prog.current}/${prog.total})…`
         : '一键刷新全部额度';
+    }
+    if (AG.els.btnAccCancelRefresh) {
+      const showCancel = Boolean(AG.state.accountsRefreshProgress);
+      AG.els.btnAccCancelRefresh.style.display = showCancel ? 'inline-flex' : 'none';
+      AG.els.btnAccCancelRefresh.disabled = Boolean(AG.state.accountsCancelling);
+      AG.els.btnAccCancelRefresh.textContent = AG.state.accountsCancelling ? '停止中…' : '停止';
     }
     if (AG.els.btnAccExport) {
       AG.els.btnAccExport.disabled = (accounts.length === 0 && !cur?.loggedIn) || busy;
@@ -424,11 +541,12 @@
     // Saved Accounts List
     if (!AG.els.accList) return;
     const q = String(AG.state.accountsSearch || '').trim().toLowerCase();
-    const filtered = q
+    const matched = q
       ? accounts.filter((a) =>
           [a.label, a.email, a.name, a.authMethod, a.rtPreview].some((v) => String(v || '').toLowerCase().includes(q))
         )
       : accounts;
+    const filtered = sortAccountsForDisplay(matched, AG.state.accountsSort || 'default');
 
     if (accounts.length === 0) {
       AG.els.accList.innerHTML = `<div class="acc-empty-box">
@@ -487,7 +605,8 @@
 
         const primaryActionBtn = a.isActive
           ? `<button type="button" class="insp-mini-btn" data-acc-action="refresh-quota" data-id="${AG.escapeHtml(a.id)}" ${busy ? 'disabled' : ''}>刷新额度</button>`
-          : `<button type="button" class="insp-mini-btn primary" data-acc-action="switch" data-id="${AG.escapeHtml(a.id)}" ${busy ? 'disabled' : ''}>切换</button>`;
+          : `<button type="button" class="insp-mini-btn primary" data-acc-action="switch" data-id="${AG.escapeHtml(a.id)}" ${busy ? 'disabled' : ''}>切换</button>
+             <button type="button" class="insp-mini-btn" data-acc-action="refresh-quota" data-id="${AG.escapeHtml(a.id)}" title="单独查询该账号实时额度（查完自动恢复原账号）" ${busy || !a.hasRt ? 'disabled' : ''}>刷新额度</button>`;
 
         return `<div class="acc-item ${a.isActive ? 'active' : ''} ${a.status === 'error' ? 'has-error' : ''}" data-account-id="${AG.escapeHtml(a.id)}">
           <div class="acc-item-top">
@@ -536,6 +655,7 @@
     } finally {
       AG.state.accountsLoading = false;
       AG.renderAccountCard();
+      AG.renderQuotaCard?.();
       if (AG.els.accountsModal && AG.els.accountsModal.style.display === 'flex') {
         AG.renderAccountsModal();
       }
@@ -805,6 +925,57 @@
     }
   };
 
+  AG.refreshSingleAccountQuota = async function refreshSingleAccountQuota(accountId, force = false) {
+    if (!accountId || AG.state.accountsBusy) return;
+    AG.state.accountsBusy = true;
+    AG.renderAccountCard();
+    if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
+
+    try {
+      const res = await AG.api.refreshAccountQuota(accountId, { force });
+      if (res?.needConfirmRunning) {
+        AG.state.accountsBusy = false;
+        AG.renderAccountCard();
+        if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
+        const ok = await AG.showConfirm({
+          title: '确认刷新该账号额度',
+          message: res.error || '当前有正在运行的对话，刷新非当前账号额度会短暂切换凭证，确定继续吗？',
+          okText: '继续刷新',
+          danger: true
+        });
+        if (ok) await AG.refreshSingleAccountQuota(accountId, true);
+        return;
+      }
+      if (res?.state) AG.state.accountsState = res.state;
+      if (res?.activeQuota && res.activeQuota.ok) {
+        AG.state.quota = res.activeQuota;
+        AG.state.lastQuotaFetchAt = Date.now();
+      }
+      AG.renderQuotaCard?.();
+      if (!res?.ok) {
+        AG.showToast(res?.error || '刷新该账号额度失败', 'error');
+        return;
+      }
+      AG.showToast(`已刷新「${getDisplayTitle(res.account)}」的实时额度`);
+    } catch (err) {
+      AG.showToast(`刷新额度失败：${err?.message || err}`, 'error');
+    } finally {
+      AG.state.accountsBusy = false;
+      AG.renderAccountCard();
+      if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
+    }
+  };
+
+  AG.cancelRefreshAllAccountsQuotas = async function cancelRefreshAllAccountsQuotas() {
+    if (!AG.state.accountsRefreshProgress || AG.state.accountsCancelling) return;
+    AG.state.accountsCancelling = true;
+    AG.renderAccountCard();
+    if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
+    try {
+      await AG.api.cancelRefreshAllAccountQuotas?.();
+    } catch {}
+  };
+
   AG.refreshAllAccountsQuotas = async function refreshAllAccountsQuotas(force = false) {
     if (AG.state.accountsBusy) return;
     const total = Array.isArray(AG.state.accountsState?.accounts) ? AG.state.accountsState.accounts.length : 0;
@@ -814,6 +985,7 @@
     }
 
     AG.state.accountsBusy = true;
+    AG.state.accountsCancelling = false;
     AG.state.accountsRefreshProgress = { current: 0, total };
     AG.renderAccountCard();
     if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
@@ -822,6 +994,7 @@
       const res = await AG.api.refreshAllAccountQuotas({ force });
       if (res?.needConfirmRunning) {
         AG.state.accountsBusy = false;
+        AG.state.accountsCancelling = false;
         AG.state.accountsRefreshProgress = null;
         AG.renderAccountCard();
         if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
@@ -843,10 +1016,11 @@
       if (res.activeQuota && res.activeQuota.ok) {
         AG.state.quota = res.activeQuota;
         AG.state.lastQuotaFetchAt = Date.now();
-        AG.renderQuotaCard();
       }
-      const summary =
-        res.failed > 0
+      AG.renderQuotaCard?.();
+      const summary = res.cancelled
+        ? `已停止刷新：已完成 ${res.completed}/${res.total} 个（成功 ${res.succeeded}，失败 ${res.failed}），已恢复原账号`
+        : res.failed > 0
           ? `全部额度刷新完成：成功 ${res.succeeded} 个，失败 ${res.failed} 个`
           : `已刷新全部 ${res.succeeded} 个账号的实时额度`;
       AG.showToast(summary, res.failed > 0 && res.succeeded === 0 ? 'error' : 'info');
@@ -854,6 +1028,7 @@
       AG.showToast(`刷新全部额度失败：${err?.message || err}`, 'error');
     } finally {
       AG.state.accountsBusy = false;
+      AG.state.accountsCancelling = false;
       AG.state.accountsRefreshProgress = null;
       AG.renderAccountCard();
       if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
@@ -914,6 +1089,12 @@
       if (refreshAllBtn) {
         e.stopPropagation();
         await AG.refreshAllAccountsQuotas(false);
+        return;
+      }
+      const cancelRefreshBtn = e.target.closest('[data-acc-pop-cancel-refresh]');
+      if (cancelRefreshBtn) {
+        e.stopPropagation();
+        await AG.cancelRefreshAllAccountsQuotas();
         return;
       }
       const exportBtn = e.target.closest('[data-acc-pop-export]');
@@ -988,7 +1169,12 @@
     });
 
     // List toolbar actions
+    AG.els.accSortSelect?.addEventListener('change', () => {
+      AG.state.accountsSort = AG.els.accSortSelect.value || 'default';
+      AG.renderAccountsModal();
+    });
     AG.els.btnAccRefreshAllQuota?.addEventListener('click', () => AG.refreshAllAccountsQuotas(false));
+    AG.els.btnAccCancelRefresh?.addEventListener('click', () => AG.cancelRefreshAllAccountsQuotas());
     AG.els.btnAccImportCurrent?.addEventListener('click', () => AG.importCurrentCliAccount());
     AG.els.btnAccExport?.addEventListener('click', () => AG.exportAccountsWithRt());
 
@@ -1022,9 +1208,7 @@
       if (action === 'switch') {
         await AG.switchToAccount(id);
       } else if (action === 'refresh-quota') {
-        await AG.refreshQuota(true);
-        await AG.refreshAccountsState(true);
-        AG.showToast('已刷新当前账号额度');
+        await AG.refreshSingleAccountQuota(id, false);
       } else if (action === 'edit') {
         AG.state.editingAccountId = id;
         AG.renderAccountsModal();

@@ -125,6 +125,8 @@
     accountsLoading: false,
     accountsBusy: false,
     accountsRefreshProgress: null,
+    accountsCancelling: false,
+    accountsSort: 'default', // 'default' | 'gemini_5h' | 'claude_5h'
     accountsModalTab: 'list', // 'list' | 'rt' | 'batch'
     accountsSearch: '',
     editingAccountId: '',
@@ -384,7 +386,9 @@
     accPaneBatch: $('acc-pane-batch'),
     accSearchWrap: $('acc-search-wrap'),
     accSearchInput: $('acc-search-input'),
+    accSortSelect: $('acc-sort-select'),
     btnAccRefreshAllQuota: $('btn-acc-refresh-all-quota'),
+    btnAccCancelRefresh: $('btn-acc-cancel-refresh'),
     btnAccImportCurrent: $('btn-acc-import-current'),
     btnAccExport: $('btn-acc-export'),
     accList: $('acc-list'),
@@ -485,9 +489,17 @@
     return { filePath, startLine, endLine };
   };
 
-  AG.openMarkdownLink = async function openMarkdownLink(href) {
+  AG.openMarkdownLink = async function openMarkdownLink(href, opts = {}) {
     const localFile = AG.parseLocalFileLink(href);
     if (localFile) {
+      if (opts && opts.preview && typeof AG.openFilePreview === 'function') {
+        await AG.openFilePreview(localFile.filePath, {
+          startLine: localFile.startLine,
+          endLine: localFile.endLine,
+          fallbackShowInFolder: true
+        });
+        return;
+      }
       const ok = await AG.api.showInFolder(localFile.filePath);
       if (!ok) AG.showToast('文件不存在或已被移动', 'error');
       return;

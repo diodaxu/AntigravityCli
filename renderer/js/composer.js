@@ -67,6 +67,13 @@
     return { baseKey: id.toLowerCase(), baseName: label, effortKey: '', effortLabel: '', effortCn: '', effortOrder: 99, model: m };
   }
 
+  AG.modelHasEmbeddedEffort = function modelHasEmbeddedEffort(modelId) {
+    const id = String(modelId || '').trim();
+    if (!id) return false;
+    const found = (AG.state.models || []).find((m) => m && m.id === id);
+    return Boolean(parseModelBaseAndEffort(found || { id, label: AG.getModelLabel(id) }).effortKey);
+  };
+
   function classifyMainModelGroup(entry) {
     const k = (entry.baseKey || '').toLowerCase();
     const n = (entry.baseName || '').toLowerCase();
@@ -370,9 +377,15 @@
 
   AG.selectModel = async function selectModel(modelId) {
     if (!modelId) return;
-    AG.state.settings = await AG.api.saveSettings({ model: modelId });
+    const patch = { model: modelId };
+    const hasEmbedded = AG.modelHasEmbeddedEffort(modelId);
+    if (hasEmbedded && (AG.state.settings.effort || AG.state.activeConv?.effort)) {
+      patch.effort = '';
+    }
+    AG.state.settings = await AG.api.saveSettings(patch);
     if (AG.state.activeConv) {
       AG.state.activeConv.model = modelId;
+      if (hasEmbedded) AG.state.activeConv.effort = '';
       if (AG.state.activeConv.messages?.length > 0) {
         await AG.api.updateConversationMeta(AG.state.activeConv.id, { model: modelId });
       }
@@ -594,7 +607,10 @@
     AG.els.btnModelPicker.title = `当前模型：${AG.getModelLabel(activeModelId)} (${activeModelId})\n点击切换或搜索模型`;
 
     AG.els.modeSelect.value = conv?.mode ?? AG.state.settings.mode ?? '';
-    AG.els.effortSelect.value = conv?.effort ?? AG.state.settings.effort ?? '';
+    const effVal = conv?.effort ?? AG.state.settings.effort ?? '';
+    AG.els.effortSelect.value = effVal;
+    const hideEffortSelect = AG.modelHasEmbeddedEffort(activeModelId) && !effVal;
+    AG.els.effortSelect.style.display = hideEffortSelect ? 'none' : '';
     AG.els.btnSkipPerm.classList.toggle('active', Boolean(AG.state.settings.skipPermissions));
     AG.els.btnSandbox.classList.toggle('active', Boolean(AG.state.settings.sandbox));
     const orchActive = Boolean(AG.state.orchestrationData?.active);
@@ -708,18 +724,26 @@
     const b5h = findBucket(activeGroup, '5h');
     const bWk = findBucket(activeGroup, 'weekly');
     const rows = [];
+    let minActivePct = 100;
     for (const [label, bucket] of [
       ['5h', b5h],
       ['周', bWk]
     ]) {
       if (!bucket) continue;
       const pct = Math.max(0, Math.min(100, Math.round((bucket.remaining_fraction ?? 0) * 100)));
+      if (pct < minActivePct) minActivePct = pct;
       const resetTip = AG.formatResetCountdown(bucket.reset_time);
       rows.push(`<div class="quota-bar-row" title="${AG.escapeHtml(bucket.name || label)}：剩余 ${pct}%${resetTip ? ` (${resetTip})` : ''}">
         <span class="quota-bar-lbl">${label}</span>
         <div class="quota-track"><div class="quota-fill ${getQuotaLevelClass(pct)}" style="width:${pct}%"></div></div>
         <span class="quota-bar-val">${pct}%</span>
       </div>`);
+    }
+    if (minActivePct <= 5 && typeof AG.findBestBackupAccountForModel === 'function') {
+      const best = AG.findBestBackupAccountForModel(AG.getActiveModelId());
+      if (best) {
+        rows.push(`<button type="button" class="quota-switch-btn" data-quota-quick-switch="${AG.escapeHtml(best.id)}" title="当前模型额度见底，点击一键切换至剩余额度最高的账号">切到「${AG.escapeHtml(best.title)}」(${best.pct}%) →</button>`);
+      }
     }
     AG.els.quotaBars.innerHTML = rows.join('');
 

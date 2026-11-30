@@ -617,6 +617,9 @@ class AccountManager {
     this.getCustomAgyPath = options.getCustomAgyPath || (() => '');
     this.getRunningCount = options.getRunningCount || (() => 0);
     this._lock = Promise.resolve();
+    this._swappingDepth = 0;
+    this._swapReason = '';
+    this._cancelRefreshAllRequested = false;
     this._accounts = this._loadVault();
   }
 
@@ -624,6 +627,36 @@ class AccountManager {
     const run = this._lock.then(() => fn(), () => fn());
     this._lock = run.catch(() => {});
     return run;
+  }
+
+  isSwappingCredentials() {
+    return this._swappingDepth > 0;
+  }
+
+  getSwapStatus() {
+    return {
+      swapping: this._swappingDepth > 0,
+      reason: this._swapReason || ''
+    };
+  }
+
+  async _runWithSwapGuard(reason, fn) {
+    this._swappingDepth++;
+    this._swapReason = reason || 'swap';
+    try {
+      return await fn();
+    } finally {
+      this._swappingDepth = Math.max(0, this._swappingDepth - 1);
+      if (this._swappingDepth === 0) this._swapReason = '';
+    }
+  }
+
+  cancelRefreshAllQuotas() {
+    if (this._swappingDepth > 0 && this._swapReason === 'refresh-all-quotas') {
+      this._cancelRefreshAllRequested = true;
+      return { ok: true, cancelling: true };
+    }
+    return { ok: true, cancelling: false };
   }
 
   _canEncrypt() {
@@ -1116,6 +1149,7 @@ class AccountManager {
       };
     }
 
+    return await this._runWithSwapGuard('switch-account', async () => {
     // 1. Snapshot current live keyring & CLI cache files before touching anything
     let prevRaw = null;
     try {
@@ -1316,6 +1350,7 @@ class AccountManager {
       quota: quotaRes,
       state
     };
+    });
   }
 
   async loginWithRefreshToken({
@@ -1407,50 +1442,52 @@ class AccountManager {
         };
       }
 
-      let autoBackedUp = false;
-      if (autoBackup) {
-        try {
-          const raw = await this.keyring.readRaw();
-          const cred = raw ? parseKeyringBlob(raw) : null;
-          if (cred && cred.refreshToken) {
-            const cache = this._readCliCacheFiles();
-            const matched = this._findAccountByCred(cred);
-            if (matched) {
-              if (cred.accessToken && cred.accessToken !== EXPIRED_SENTINEL_ACCESS) {
-                matched.accessToken = cred.accessToken;
-                matched.tokenExpiry = cred.expiry || matched.tokenExpiry;
-                matched.expiresIn = cred.expiresIn || matched.expiresIn;
+      return await this._runWithSwapGuard('logout', async () => {
+        let autoBackedUp = false;
+        if (autoBackup) {
+          try {
+            const raw = await this.keyring.readRaw();
+            const cred = raw ? parseKeyringBlob(raw) : null;
+            if (cred && cred.refreshToken) {
+              const cache = this._readCliCacheFiles();
+              const matched = this._findAccountByCred(cred);
+              if (matched) {
+                if (cred.accessToken && cred.accessToken !== EXPIRED_SENTINEL_ACCESS) {
+                  matched.accessToken = cred.accessToken;
+                  matched.tokenExpiry = cred.expiry || matched.tokenExpiry;
+                  matched.expiresIn = cred.expiresIn || matched.expiresIn;
+                }
+                if (cred.email && !matched.email) matched.email = normalizeEmail(cred.email) || cred.email;
+                if (cache.defaultProjectId) matched.defaultProjectId = cache.defaultProjectId.trim();
+                if (cache.onboardingJson) matched.onboardingJson = cache.onboardingJson.trim();
+                matched.updatedAt = Date.now();
+                this._saveVault();
+              } else if (autoBackupNew) {
+                this._upsertAccountInternal({
+                  refreshToken: cred.refreshToken,
+                  accessToken: cred.accessToken,
+                  expiry: cred.expiry,
+                  expiresIn: cred.expiresIn,
+                  email: cred.email,
+                  label: cred.email ? '' : '原登录账号',
+                  authMethod: cred.authMethod,
+                  defaultProjectId: cache.defaultProjectId || '',
+                  onboardingJson: cache.onboardingJson || '',
+                  status: 'ok',
+                  lastUsedAt: Date.now()
+                });
+                this._saveVault();
+                autoBackedUp = true;
               }
-              if (cred.email && !matched.email) matched.email = normalizeEmail(cred.email) || cred.email;
-              if (cache.defaultProjectId) matched.defaultProjectId = cache.defaultProjectId.trim();
-              if (cache.onboardingJson) matched.onboardingJson = cache.onboardingJson.trim();
-              matched.updatedAt = Date.now();
-              this._saveVault();
-            } else if (autoBackupNew) {
-              this._upsertAccountInternal({
-                refreshToken: cred.refreshToken,
-                accessToken: cred.accessToken,
-                expiry: cred.expiry,
-                expiresIn: cred.expiresIn,
-                email: cred.email,
-                label: cred.email ? '' : '原登录账号',
-                authMethod: cred.authMethod,
-                defaultProjectId: cache.defaultProjectId || '',
-                onboardingJson: cache.onboardingJson || '',
-                status: 'ok',
-                lastUsedAt: Date.now()
-              });
-              this._saveVault();
-              autoBackedUp = true;
             }
-          }
-        } catch {}
-      }
+          } catch {}
+        }
 
-      await this.keyring.deleteRaw();
-      this._writeCliCacheFiles({ defaultProjectId: null, onboardingJson: null });
-      const state = await this.getState({ syncActive: false });
-      return { ok: true, autoBackedUp, state };
+        await this.keyring.deleteRaw();
+        this._writeCliCacheFiles({ defaultProjectId: null, onboardingJson: null });
+        const state = await this.getState({ syncActive: false });
+        return { ok: true, autoBackedUp, state };
+      });
     });
   }
 
@@ -1476,6 +1513,168 @@ class AccountManager {
     } catch {
       return false;
     }
+  }
+
+  async _probeAccountQuotaLocked(acc, { isOrigActive = false, onSwapped = null, onOrigUpdated = null } = {}) {
+    try {
+      if (!isOrigActive) {
+        const payloadStr = buildKeyringPayload({
+          accessToken: acc.accessToken,
+          refreshToken: acc.refreshToken,
+          expiry: acc.tokenExpiry,
+          expiresIn: acc.expiresIn,
+          authMethod: acc.authMethod,
+          email: acc.email,
+          forceRefresh: !isAccessTokenFresh(acc.accessToken, acc.tokenExpiry)
+        });
+        await this.keyring.writeRaw(payloadStr);
+        if (typeof onSwapped === 'function') onSwapped();
+        this._writeCliCacheFiles({
+          defaultProjectId: acc.defaultProjectId || null,
+          onboardingJson: acc.onboardingJson || null
+        });
+      }
+
+      const qRes = await this.fetchQuota(this.getCustomAgyPath());
+      let afterRaw = null;
+      try {
+        afterRaw = await this.keyring.readRaw();
+      } catch {}
+      const afterCred = afterRaw ? parseKeyringBlob(afterRaw) : null;
+      const afterCache = this._readCliCacheFiles();
+
+      if (isOrigActive && typeof onOrigUpdated === 'function') {
+        onOrigUpdated(afterRaw, afterCache);
+      }
+
+      if (afterCred) {
+        if (afterCred.accessToken && afterCred.accessToken !== EXPIRED_SENTINEL_ACCESS) {
+          acc.accessToken = afterCred.accessToken;
+          acc.tokenExpiry = afterCred.expiry || acc.tokenExpiry;
+          acc.expiresIn = afterCred.expiresIn || acc.expiresIn;
+        }
+        if (afterCred.refreshToken && afterCred.refreshToken !== acc.refreshToken) {
+          acc.refreshToken = afterCred.refreshToken;
+          acc.rtHash = sha256Hex(afterCred.refreshToken);
+          acc.rtPreview = maskRefreshToken(afterCred.refreshToken);
+        }
+        if (afterCred.email && !acc.email) {
+          acc.email = normalizeEmail(afterCred.email) || afterCred.email;
+        }
+        if (afterCred.authMethod) {
+          acc.authMethod = afterCred.authMethod;
+        }
+      }
+      if (afterCache.defaultProjectId) acc.defaultProjectId = afterCache.defaultProjectId.trim();
+      if (afterCache.onboardingJson) acc.onboardingJson = afterCache.onboardingJson.trim();
+
+      if (qRes && qRes.ok) {
+        acc.quota = qRes;
+        acc.status = 'ok';
+        acc.lastError = '';
+        acc.updatedAt = Date.now();
+
+        if (
+          afterCred &&
+          isAccessTokenFresh(afterCred.accessToken, afterCred.expiry, 15_000) &&
+          (!acc.email || !acc.name || !acc.picture)
+        ) {
+          const info = await this.fetchGoogleUserInfo(afterCred.accessToken);
+          if (info) {
+            if (info.email && !acc.email) acc.email = info.email;
+            if (info.name && !acc.name) acc.name = info.name;
+            if (info.picture && !acc.picture) acc.picture = info.picture;
+          }
+        }
+
+        this._saveVault();
+        return { ok: true, quota: qRes, error: '' };
+      }
+
+      const errMsg = formatAuthError(qRes?.error || '获取额度失败');
+      acc.status = 'error';
+      acc.lastError = errMsg;
+      acc.updatedAt = Date.now();
+      this._saveVault();
+      return { ok: false, quota: null, error: errMsg };
+    } catch (err) {
+      const errMsg = formatAuthError(err?.message || String(err));
+      acc.status = 'error';
+      acc.lastError = errMsg;
+      acc.updatedAt = Date.now();
+      this._saveVault();
+      return { ok: false, quota: null, error: errMsg };
+    }
+  }
+
+  async refreshAccountQuota(accountId, { force = false } = {}) {
+    return this._withLock(async () => {
+      if (typeof this.fetchQuota !== 'function') {
+        return { ok: false, error: '当前环境未配置额度查询接口' };
+      }
+      const target = this._accounts.find((a) => a.id === accountId);
+      if (!target) {
+        return { ok: false, error: '未找到指定账号' };
+      }
+      if (!target.refreshToken) {
+        return { ok: false, error: '该账号缺少 Refresh Token，无法刷新额度' };
+      }
+
+      let origRaw = null;
+      try {
+        origRaw = await this.keyring.readRaw();
+      } catch {}
+      const origCred = origRaw ? parseKeyringBlob(origRaw) : null;
+      const origCache = this._readCliCacheFiles();
+      const origMatched = this._findAccountByCred(origCred);
+      const isOrigActive = Boolean(origMatched && target.id === origMatched.id);
+
+      if (!isOrigActive) {
+        const runningCount = Number(this.getRunningCount() || 0);
+        if (runningCount > 0 && !force) {
+          return {
+            ok: false,
+            needConfirmRunning: true,
+            runningCount,
+            error: `当前有 ${runningCount} 个对话正在运行，刷新非当前账号的额度会短暂切换凭证，可能影响进行中的请求，是否继续？`
+          };
+        }
+      }
+
+      let keyringSwapped = false;
+      const probeRes = await this._runWithSwapGuard('refresh-one-quota', async () => {
+        try {
+          return await this._probeAccountQuotaLocked(target, {
+            isOrigActive,
+            onSwapped: () => {
+              keyringSwapped = true;
+            }
+          });
+        } finally {
+          if (keyringSwapped) {
+            try {
+              if (origRaw) {
+                await this.keyring.writeRaw(origRaw);
+              } else {
+                await this.keyring.deleteRaw();
+              }
+            } catch {}
+            this._writeCliCacheFiles(origCache);
+          }
+        }
+      });
+
+      const state = await this.getState({ syncActive: false });
+      return {
+        ok: probeRes.ok,
+        error: probeRes.error,
+        isActive: isOrigActive,
+        account: state.accounts.find((a) => a.id === target.id) || null,
+        quota: probeRes.quota,
+        activeQuota: isOrigActive && probeRes.ok ? probeRes.quota : null,
+        state
+      };
+    });
   }
 
   async refreshAllQuotas({ force = false, onProgress = null } = {}) {
@@ -1517,10 +1716,12 @@ class AccountManager {
       const results = [];
       let succeeded = 0;
       let failed = 0;
+      let cancelled = false;
       let activeQuota = null;
       let latestOrigRaw = origRaw;
       let latestOrigCache = { ...origCache };
       let keyringSwapped = false;
+      this._cancelRefreshAllRequested = false;
 
       const emitProgress = async (current, acc, ok, errMsg = '') => {
         if (typeof onProgress !== 'function') return;
@@ -1538,128 +1739,60 @@ class AccountManager {
         } catch {}
       };
 
-      try {
-        for (let i = 0; i < ordered.length; i++) {
-          const acc = ordered[i];
-          const isOrigActive = Boolean(origMatched && acc.id === origMatched.id);
-
-          try {
-            if (!isOrigActive) {
-              const payloadStr = buildKeyringPayload({
-                accessToken: acc.accessToken,
-                refreshToken: acc.refreshToken,
-                expiry: acc.tokenExpiry,
-                expiresIn: acc.expiresIn,
-                authMethod: acc.authMethod,
-                email: acc.email,
-                forceRefresh: !isAccessTokenFresh(acc.accessToken, acc.tokenExpiry)
-              });
-              await this.keyring.writeRaw(payloadStr);
-              keyringSwapped = true;
-              this._writeCliCacheFiles({
-                defaultProjectId: acc.defaultProjectId || null,
-                onboardingJson: acc.onboardingJson || null
-              });
+      await this._runWithSwapGuard('refresh-all-quotas', async () => {
+        try {
+          for (let i = 0; i < ordered.length; i++) {
+            if (this._cancelRefreshAllRequested) {
+              cancelled = true;
+              break;
             }
-
-            const qRes = await this.fetchQuota(this.getCustomAgyPath());
-            let afterRaw = null;
-            try {
-              afterRaw = await this.keyring.readRaw();
-            } catch {}
-            const afterCred = afterRaw ? parseKeyringBlob(afterRaw) : null;
-            const afterCache = this._readCliCacheFiles();
-
-            if (isOrigActive) {
-              if (afterRaw) latestOrigRaw = afterRaw;
-              if (afterCache.defaultProjectId || afterCache.onboardingJson) {
-                latestOrigCache = afterCache;
-              }
-            }
-
-            if (afterCred) {
-              if (afterCred.accessToken && afterCred.accessToken !== EXPIRED_SENTINEL_ACCESS) {
-                acc.accessToken = afterCred.accessToken;
-                acc.tokenExpiry = afterCred.expiry || acc.tokenExpiry;
-                acc.expiresIn = afterCred.expiresIn || acc.expiresIn;
-              }
-              if (afterCred.refreshToken && afterCred.refreshToken !== acc.refreshToken) {
-                acc.refreshToken = afterCred.refreshToken;
-                acc.rtHash = sha256Hex(afterCred.refreshToken);
-                acc.rtPreview = maskRefreshToken(afterCred.refreshToken);
-              }
-              if (afterCred.email && !acc.email) {
-                acc.email = normalizeEmail(afterCred.email) || afterCred.email;
-              }
-              if (afterCred.authMethod) {
-                acc.authMethod = afterCred.authMethod;
-              }
-            }
-            if (afterCache.defaultProjectId) acc.defaultProjectId = afterCache.defaultProjectId.trim();
-            if (afterCache.onboardingJson) acc.onboardingJson = afterCache.onboardingJson.trim();
-
-            if (qRes && qRes.ok) {
-              acc.quota = qRes;
-              acc.status = 'ok';
-              acc.lastError = '';
-              acc.updatedAt = Date.now();
-              if (isOrigActive) activeQuota = qRes;
-
-              if (
-                afterCred &&
-                isAccessTokenFresh(afterCred.accessToken, afterCred.expiry, 15_000) &&
-                (!acc.email || !acc.name || !acc.picture)
-              ) {
-                const info = await this.fetchGoogleUserInfo(afterCred.accessToken);
-                if (info) {
-                  if (info.email && !acc.email) acc.email = info.email;
-                  if (info.name && !acc.name) acc.name = info.name;
-                  if (info.picture && !acc.picture) acc.picture = info.picture;
+            const acc = ordered[i];
+            const isOrigActive = Boolean(origMatched && acc.id === origMatched.id);
+            const probeRes = await this._probeAccountQuotaLocked(acc, {
+              isOrigActive,
+              onSwapped: () => {
+                keyringSwapped = true;
+              },
+              onOrigUpdated: (afterRaw, afterCache) => {
+                if (afterRaw) latestOrigRaw = afterRaw;
+                if (afterCache.defaultProjectId || afterCache.onboardingJson) {
+                  latestOrigCache = afterCache;
                 }
               }
+            });
 
-              this._saveVault();
+            if (probeRes.ok) {
+              if (isOrigActive) activeQuota = probeRes.quota;
               succeeded++;
               results.push({ id: acc.id, ok: true, error: '' });
               await emitProgress(i + 1, acc, true, '');
             } else {
-              const errMsg = formatAuthError(qRes?.error || '获取额度失败');
-              acc.status = 'error';
-              acc.lastError = errMsg;
-              acc.updatedAt = Date.now();
-              this._saveVault();
               failed++;
-              results.push({ id: acc.id, ok: false, error: errMsg });
-              await emitProgress(i + 1, acc, false, errMsg);
+              results.push({ id: acc.id, ok: false, error: probeRes.error });
+              await emitProgress(i + 1, acc, false, probeRes.error);
             }
-          } catch (err) {
-            const errMsg = formatAuthError(err?.message || String(err));
-            acc.status = 'error';
-            acc.lastError = errMsg;
-            acc.updatedAt = Date.now();
-            this._saveVault();
-            failed++;
-            results.push({ id: acc.id, ok: false, error: errMsg });
-            await emitProgress(i + 1, acc, false, errMsg);
+          }
+        } finally {
+          this._cancelRefreshAllRequested = false;
+          if (keyringSwapped) {
+            try {
+              if (latestOrigRaw) {
+                await this.keyring.writeRaw(latestOrigRaw);
+              } else {
+                await this.keyring.deleteRaw();
+              }
+            } catch {}
+            this._writeCliCacheFiles(latestOrigCache);
           }
         }
-      } finally {
-        if (keyringSwapped) {
-          try {
-            if (latestOrigRaw) {
-              await this.keyring.writeRaw(latestOrigRaw);
-            } else {
-              await this.keyring.deleteRaw();
-            }
-          } catch {}
-          this._writeCliCacheFiles(latestOrigCache);
-        }
-      }
+      });
 
       const state = await this.getState({ syncActive: false });
       return {
         ok: true,
+        cancelled,
         total: ordered.length,
+        completed: results.length,
         succeeded,
         failed,
         results,
