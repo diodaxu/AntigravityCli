@@ -8,7 +8,7 @@
     "url": "https://github.com/diodaxu/AntigravityCli.git"
   },
   "scripts": {
-    "start": "electron .",
+    "start": "node start.js",
     "mobile-server": "node mobile-bridge.js",
     "mobile-tunnel": "node mobile-bridge.js --tunnel",
     "build:apk": "powershell -ExecutionPolicy Bypass -File android-app/build-apk.ps1"
