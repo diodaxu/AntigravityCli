@@ -31,6 +31,38 @@
   };
 
   const renderedToolMap = new Map();
+  const lazyToolGroupsMap = new Map();
+  const thinkingTextMap = new Map();
+
+  const INITIAL_RENDER_WINDOW = 30;
+  const WINDOW_THRESHOLD = 40;
+
+  AG.ensureThinkingBodyPopulated = function ensureThinkingBodyPopulated(cardEl) {
+    if (!cardEl) return;
+    const bodyEl = cardEl.querySelector(':scope > .thinking-body');
+    if (!bodyEl || bodyEl.dataset.lazy !== '1') return;
+    const key = cardEl.dataset.thinkingKey || cardEl.dataset.blockKey || '';
+    const fullText = thinkingTextMap.get(key);
+    if (typeof fullText === 'string') {
+      bodyEl.textContent = fullText;
+    }
+    delete bodyEl.dataset.lazy;
+  };
+
+  AG.ensureToolStackPopulated = function ensureToolStackPopulated(stackEl) {
+    if (!stackEl || stackEl.dataset.cardsLazy !== '1') return;
+    const entry = lazyToolGroupsMap.get(stackEl.dataset.blockKey);
+    delete stackEl.dataset.cardsLazy;
+    if (!entry || !Array.isArray(entry.group) || entry.group.length === 0) return;
+    const frag = document.createDocumentFragment();
+    for (const { block, idx } of entry.group) {
+      const toolKey = `${entry.msgId}-b${idx}`;
+      const existingCard = stackEl.querySelector(`:scope > .tool-card[data-tool-key="${CSS.escape(toolKey)}"]`);
+      if (existingCard) continue;
+      frag.appendChild(createElementFromHtml(buildToolCardHtml(block.tool, toolKey, false)));
+    }
+    stackEl.appendChild(frag);
+  };
 
   AG.isUpdateStepsTool = function isUpdateStepsTool(tool) {
     return /^(?:[a-z0-9_]+:)?update_steps$/i.test(String(tool?.name || '').trim());
@@ -260,17 +292,21 @@
   }
 
   function buildThinkingBlockHtml(block, blockKey, isOpen, previewSource = '', thinkCount = 1) {
-    const rawPrev = previewSource || block.text || '';
+    const fullText = String(block.text || '');
+    thinkingTextMap.set(blockKey, fullText);
+    const rawPrev = previewSource || fullText;
     const preview = String(rawPrev).replace(/\s+/g, ' ').slice(0, 72);
     const titleText = thinkCount > 1 ? `思考过程 (${thinkCount} 段)` : '思考过程';
-    return `<div class="thinking-card ${isOpen ? 'open' : ''}" data-thinking-key="${AG.escapeHtml(blockKey)}" data-block-key="${AG.escapeHtml(blockKey)}" data-text-len="${(block.text || '').length}">
+    const bodyInner = isOpen ? AG.escapeHtml(fullText) : '';
+    const lazyAttr = isOpen ? '' : ' data-lazy="1"';
+    return `<div class="thinking-card ${isOpen ? 'open' : ''}" data-thinking-key="${AG.escapeHtml(blockKey)}" data-block-key="${AG.escapeHtml(blockKey)}" data-text-len="${fullText.length}">
       <div class="thinking-header" tabindex="0" role="button" aria-expanded="${isOpen ? 'true' : 'false'}">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 1.98-3A2.5 2.5 0 0 1 9.5 2Z"/><path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-1.98-3A2.5 2.5 0 0 0 14.5 2Z"/></svg>
         <span class="thinking-title">${titleText}</span>
         <span class="thinking-preview">${AG.escapeHtml(preview)}${rawPrev.length > 72 ? '…' : ''}</span>
         <svg class="tool-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
       </div>
-      <div class="thinking-body">${AG.escapeHtml(block.text || '')}</div>
+      <div class="thinking-body"${lazyAttr}>${bodyInner}</div>
     </div>`;
   }
 
@@ -519,15 +555,40 @@
       } else if (unit.kind === 'thinking') {
         const text = unit.block.text || '';
         const lenStr = String(text.length);
+        thinkingTextMap.set(unit.key, text);
         if (existing && existing.dataset.textLen === lenStr) {
           continue; // Unchanged thinking block!
         }
-        const wasOpen = existing ? existing.classList.contains('open') : false;
-        const nextEl = createElementFromHtml(
-          buildThinkingBlockHtml(unit.block, unit.key, wasOpen, unit.previewText || '', unit.thinkCount || 1)
-        );
-        if (existing) existing.replaceWith(nextEl);
-        else blocksEl.appendChild(nextEl);
+        if (existing) {
+          // Update collapsed or open thinking card in place (zero subtree teardown during streaming!)
+          existing.dataset.textLen = lenStr;
+          const thinkCount = unit.thinkCount || 1;
+          const titleEl = existing.querySelector(':scope > .thinking-header > .thinking-title');
+          if (titleEl) {
+            const nextTitle = thinkCount > 1 ? `思考过程 (${thinkCount} 段)` : '思考过程';
+            if (titleEl.textContent !== nextTitle) titleEl.textContent = nextTitle;
+          }
+          const rawPrev = unit.previewText || text;
+          const preview = String(rawPrev).replace(/\s+/g, ' ').slice(0, 72);
+          const nextPrev = `${preview}${rawPrev.length > 72 ? '…' : ''}`;
+          const prevEl = existing.querySelector(':scope > .thinking-header > .thinking-preview');
+          if (prevEl && prevEl.textContent !== nextPrev) prevEl.textContent = nextPrev;
+          const bodyEl = existing.querySelector(':scope > .thinking-body');
+          if (bodyEl) {
+            if (existing.classList.contains('open')) {
+              bodyEl.textContent = text;
+              delete bodyEl.dataset.lazy;
+            } else {
+              bodyEl.dataset.lazy = '1';
+              if (bodyEl.textContent) bodyEl.textContent = '';
+            }
+          }
+        } else {
+          const nextEl = createElementFromHtml(
+            buildThinkingBlockHtml(unit.block, unit.key, false, unit.previewText || '', unit.thinkCount || 1)
+          );
+          blocksEl.appendChild(nextEl);
+        }
       } else if (unit.kind === 'task-steps') {
         const fp = getStepsFingerprint(unit.steps, Boolean(msg.streaming));
         if (existing && existing.dataset.stepsFp === fp) {
@@ -596,18 +657,27 @@
             <div class="tool-group-actions">${stackBtnHtml}${detailBtnsHtml}</div>`;
         }
 
-        // Reconcile each tool card individually so expanded cards & scroll positions stay intact!
-        for (const { block, idx } of unit.group) {
-          const toolKey = `${msg.id}-b${idx}`;
-          const fp = getToolFingerprint(block.tool);
-          const cardEl = existing.querySelector(`:scope > .tool-card[data-tool-key="${CSS.escape(toolKey)}"]`);
-          if (cardEl && cardEl.dataset.toolFp === fp) {
-            continue; // Unchanged tool card — preserve open state, <details>, and scroll!
+        // Store group for on-demand lazy rendering; skip building hidden .tool-card DOM nodes while collapsed!
+        lazyToolGroupsMap.set(unit.key, { msgId: msg.id, group: unit.group });
+        existing.dataset.toolCount = String(unit.group.length);
+
+        if (isCollapsed) {
+          existing.dataset.cardsLazy = '1';
+        } else {
+          delete existing.dataset.cardsLazy;
+          // Reconcile each tool card individually so expanded cards & scroll positions stay intact!
+          for (const { block, idx } of unit.group) {
+            const toolKey = `${msg.id}-b${idx}`;
+            const fp = getToolFingerprint(block.tool);
+            const cardEl = existing.querySelector(`:scope > .tool-card[data-tool-key="${CSS.escape(toolKey)}"]`);
+            if (cardEl && cardEl.dataset.toolFp === fp) {
+              continue; // Unchanged tool card — preserve open state, <details>, and scroll!
+            }
+            const wasOpen = cardEl ? cardEl.classList.contains('open') : false;
+            const nextCard = createElementFromHtml(buildToolCardHtml(block.tool, toolKey, wasOpen));
+            if (cardEl) cardEl.replaceWith(nextCard);
+            else existing.appendChild(nextCard);
           }
-          const wasOpen = cardEl ? cardEl.classList.contains('open') : false;
-          const nextCard = createElementFromHtml(buildToolCardHtml(block.tool, toolKey, wasOpen));
-          if (cardEl) cardEl.replaceWith(nextCard);
-          else existing.appendChild(nextCard);
         }
       }
     }
@@ -706,6 +776,27 @@
       </div>`;
   }
 
+  AG.loadOlderMessages = async function loadOlderMessages(amount = INITIAL_RENDER_WINDOW) {
+    const conv = AG.state.activeConv;
+    if (!conv || !Array.isArray(conv.messages)) return;
+    const total = conv.messages.length;
+    if (!AG.state.renderedMsgWindow || AG.state.renderedMsgWindow.convId !== conv.id) {
+      AG.state.renderedMsgWindow = { convId: conv.id, count: INITIAL_RENDER_WINDOW };
+    }
+    const prevCount = AG.state.renderedMsgWindow.count;
+    AG.state.renderedMsgWindow.count = amount === 'all' ? total : Math.min(total, prevCount + (Number(amount) || INITIAL_RENDER_WINDOW));
+    if (AG.state.renderedMsgWindow.count === prevCount) return;
+
+    const vp = AG.els.messagesViewport;
+    const prevHeight = vp ? vp.scrollHeight : 0;
+    const prevTop = vp ? vp.scrollTop : 0;
+    await AG.renderAllMessages(false);
+    if (vp) {
+      vp.scrollTop = Math.max(0, prevTop + (vp.scrollHeight - prevHeight));
+      AG.updateScrollBottomButton();
+    }
+  };
+
   AG.renderAllMessages = async function renderAllMessages(autoScroll = true) {
     const gen = ++AG.state.renderGen;
     ++AG.state.patchGen;
@@ -716,14 +807,26 @@
 
       if (!conv || !conv.messages || conv.messages.length === 0) {
         renderedToolMap.clear();
+        lazyToolGroupsMap.clear();
+        thinkingTextMap.clear();
         AG.els.messagesInner.innerHTML = buildWelcomeHtml();
         AG.updateScrollBottomButton();
         return;
       }
 
-      // Pre-warm markdown cache in parallel so multi-turn conversations render instantaneously
+      const totalMsgs = conv.messages.length;
+      if (!AG.state.renderedMsgWindow || AG.state.renderedMsgWindow.convId !== conv.id) {
+        AG.state.renderedMsgWindow = { convId: conv.id, count: INITIAL_RENDER_WINDOW };
+      }
+      const startIdx =
+        totalMsgs > WINDOW_THRESHOLD
+          ? Math.max(0, totalMsgs - Math.max(INITIAL_RENDER_WINDOW, AG.state.renderedMsgWindow.count))
+          : 0;
+
+      // Pre-warm markdown cache ONLY for the visible window so giant conversations open instantaneously
       const uncachedTexts = [];
-      for (const msg of conv.messages) {
+      for (let i = startIdx; i < totalMsgs; i++) {
+        const msg = conv.messages[i];
         if (msg.role !== 'assistant' || msg.streaming) continue;
         for (const b of AG.ensureMessageBlocks(msg)) {
           if (b.type === 'text' && b.text && !AG.state.mdCache.has(b.text)) {
@@ -737,8 +840,22 @@
       }
 
       renderedToolMap.clear();
+      lazyToolGroupsMap.clear();
+      thinkingTextMap.clear();
       const frag = document.createDocumentFragment();
-      for (let i = 0; i < conv.messages.length; i++) {
+      if (startIdx > 0) {
+        const shownCnt = totalMsgs - startIdx;
+        frag.appendChild(
+          createElementFromHtml(`<div class="history-window-banner" data-history-banner="1">
+            <span>当前展示最近 ${shownCnt} 条消息（共 ${totalMsgs} 条，已折叠更早 ${startIdx} 条以保持流畅）</span>
+            <div class="history-window-actions">
+              <button type="button" class="history-win-btn primary" data-load-older="${INITIAL_RENDER_WINDOW}">加载更早 ${Math.min(INITIAL_RENDER_WINDOW, startIdx)} 条</button>
+              <button type="button" class="history-win-btn" data-load-older="all">加载全部</button>
+            </div>
+          </div>`)
+        );
+      }
+      for (let i = startIdx; i < totalMsgs; i++) {
         const msg = conv.messages[i];
         if (msg.role === 'user') {
           const rawDisp = msg.displayText ?? msg.text ?? '';
@@ -879,8 +996,16 @@
       }
     }
 
-    AG.updateChatHeader();
-    if (typeof AG.renderChatSubagentsPanel === 'function') {
+    const u = msg.usage;
+    const headerSig = `${msg.streaming ? 1 : 0}|${msg.contextTokens || 0}|${msg.contextCompacted ? 1 : 0}|${u ? `${u.input_tokens || 0}:${u.output_tokens || 0}:${u.cache_read_tokens || 0}:${u.thinking_tokens || 0}` : ''}`;
+    if (!msg.streaming || msg._lastHeaderSig !== headerSig) {
+      msg._lastHeaderSig = headerSig;
+      AG.updateChatHeader();
+    }
+    if (
+      typeof AG.renderChatSubagentsPanel === 'function' &&
+      (!msg.streaming || AG.state.orchestrationData?.active || AG.state.orchestrationMode || messageHasOrchTool(msg))
+    ) {
       AG.renderChatSubagentsPanel();
     }
 
@@ -1010,20 +1135,45 @@
     return `${steerInputHtml}${stopBtnHtml}${histBtnHtml}`;
   }
 
+  function messageHasOrchTool(msg) {
+    if (!msg) return false;
+    const isOrchName = (name) => /(?:^|:)(?:swarm|invoke_subagent|run_workflow)$/i.test(String(name || '').trim());
+    if (Array.isArray(msg.tools) && msg.tools.some((t) => isOrchName(t?.name))) return true;
+    if (Array.isArray(msg.blocks) && msg.blocks.some((b) => b?.type === 'tool' && isOrchName(b.tool?.name))) return true;
+    return false;
+  }
+
   AG.renderChatSubagentsPanel = function renderChatSubagentsPanel() {
     const conv = AG.state.activeConv;
     const data = AG.state.orchestrationData;
     const rows = Array.from(AG.els.messagesInner.querySelectorAll(':scope > .msg-row.assistant'));
 
-    // Choose active streaming assistant turn or latest assistant turn
+    const workers = data?.active && Array.isArray(data.members)
+      ? data.members.filter((m) => m.role !== 'coordinator')
+      : [];
+    const regularWorkers = workers.filter((m) => !m.isRoleWorker);
+    const countPool = regularWorkers.length > 0 ? regularWorkers : workers;
+    const workingCnt = countPool.filter((m) => m.status === 'working').length;
+    const hasRunningWorkflow = Array.isArray(data?.workflows) && data.workflows.some((w) => /running|pending/i.test(String(w?.state || '')));
+    const hasLiveActivity = workingCnt > 0 || hasRunningWorkflow;
+    const orchOn = Boolean(AG.state.orchestrationMode);
+    const hasOrchEntities = Boolean(data?.active && (workers.length > 0 || data.mode === 'swarm' || (data.workflows && data.workflows.length > 0)));
+
+    // Pick target assistant row:
+    // - If workers are actively running OR orchestration mode is ON, attach to active streaming row (or latest row).
+    // - Otherwise (orchestration mode is OFF and all historical subagents already finished), ONLY keep the card
+    //   attached to the latest assistant row if that row itself invoked subagents/swarm — never transplant
+    //   stale completed subagents from old turns into a brand-new unrelated turn!
     let targetRow = null;
-    for (let i = rows.length - 1; i >= 0; i--) {
-      if (rows[i].querySelector('.streaming-status')) {
-        targetRow = rows[i];
-        break;
+    if (hasOrchEntities && rows.length > 0) {
+      const streamingRow = rows.slice().reverse().find((r) => Boolean(r.querySelector('.streaming-status'))) || null;
+      const latestRow = streamingRow || rows[rows.length - 1];
+      const latestMsgId = latestRow?.dataset.msgId || '';
+      const latestMsg = (conv?.messages || []).find((m) => m && String(m.id) === latestMsgId) || null;
+      if (hasLiveActivity || orchOn || messageHasOrchTool(latestMsg)) {
+        targetRow = latestRow;
       }
     }
-    if (!targetRow && rows.length > 0) targetRow = rows[rows.length - 1];
 
     for (const r of rows) {
       if (r !== targetRow) {
@@ -1032,16 +1182,7 @@
       }
     }
 
-    const workers = data?.active && Array.isArray(data.members)
-      ? data.members.filter((m) => m.role !== 'coordinator')
-      : [];
-    const shouldShow = Boolean(
-      conv &&
-      conv.messages?.length > 0 &&
-      targetRow &&
-      data?.active &&
-      (workers.length > 0 || data.mode === 'swarm' || (data.workflows && data.workflows.length > 0))
-    );
+    const shouldShow = Boolean(conv && conv.messages?.length > 0 && targetRow && hasOrchEntities);
 
     const slot = targetRow ? targetRow.querySelector('.msg-subagents-slot') : null;
     if (!shouldShow || !slot) {
@@ -1052,9 +1193,6 @@
 
     const nearBot = isNearBottom(140);
     const collapsed = Boolean(AG.state.chatSubagentsCollapsed);
-    const regularWorkers = workers.filter((m) => !m.isRoleWorker);
-    const countPool = regularWorkers.length > 0 ? regularWorkers : workers;
-    const workingCnt = countPool.filter((m) => m.status === 'working').length;
     const doneCnt = countPool.filter((m) => m.status === 'done').length;
     const totalCnt = countPool.length;
 
@@ -1194,6 +1332,17 @@
 
     const lowerQ = query.toLowerCase();
 
+    // Hydrate lazy .thinking-body ONLY for thinking cards whose text actually matches the query
+    AG.els.messagesInner.querySelectorAll('.thinking-card').forEach((cardEl) => {
+      const bodyEl = cardEl.querySelector(':scope > .thinking-body[data-lazy="1"]');
+      if (!bodyEl) return;
+      const key = cardEl.dataset.thinkingKey || cardEl.dataset.blockKey || '';
+      const fullText = thinkingTextMap.get(key);
+      if (typeof fullText === 'string' && fullText.toLowerCase().includes(lowerQ)) {
+        AG.ensureThinkingBodyPopulated(cardEl);
+      }
+    });
+
     // Hydrate lazy .tool-details ONLY for tool cards whose output/params actually match the query
     AG.els.messagesInner.querySelectorAll('.tool-card').forEach((cardEl) => {
       const detailsEl = cardEl.querySelector(':scope > .tool-details[data-lazy="1"]');
@@ -1263,10 +1412,13 @@
   function revealFoldedMatchAncestors(markEl) {
     if (!markEl) return;
     const thinkingCard = markEl.closest('.thinking-card');
-    if (thinkingCard && !thinkingCard.classList.contains('open')) {
-      thinkingCard.classList.add('open');
-      const hdr = thinkingCard.querySelector(':scope > .thinking-header');
-      if (hdr) hdr.setAttribute('aria-expanded', 'true');
+    if (thinkingCard) {
+      AG.ensureThinkingBodyPopulated(thinkingCard);
+      if (!thinkingCard.classList.contains('open')) {
+        thinkingCard.classList.add('open');
+        const hdr = thinkingCard.querySelector(':scope > .thinking-header');
+        if (hdr) hdr.setAttribute('aria-expanded', 'true');
+      }
     }
     const toolCard = markEl.closest('.tool-card');
     if (toolCard) {
@@ -1309,7 +1461,9 @@
     AG.els.findBar.style.display = 'flex';
     AG.els.findInput.focus();
     AG.els.findInput.select();
-    if (AG.els.findInput.value.trim()) {
+    if (AG.els.messagesInner?.querySelector('[data-history-banner]')) {
+      AG.loadOlderMessages('all');
+    } else if (AG.els.findInput.value.trim()) {
       AG.runFindInChat(true);
     }
   };

@@ -614,10 +614,11 @@
     AG.els.btnSkipPerm.classList.toggle('active', Boolean(AG.state.settings.skipPermissions));
     AG.els.btnSandbox.classList.toggle('active', Boolean(AG.state.settings.sandbox));
     const orchActive = Boolean(AG.state.orchestrationData?.active);
+    const orchWorking = Number(AG.state.orchestrationData?.summary?.working || 0);
     const orchOn = Boolean(AG.state.orchestrationMode);
     if (AG.els.btnOrchMode) {
-      AG.els.btnOrchMode.classList.toggle('active', orchOn || orchActive);
-      AG.els.btnOrchMode.classList.toggle('orch-live', orchActive);
+      AG.els.btnOrchMode.classList.toggle('active', orchOn);
+      AG.els.btnOrchMode.classList.toggle('orch-live', Boolean(orchActive && orchWorking > 0));
     }
     if (AG.els.orchModeBanner) {
       AG.els.orchModeBanner.style.display = orchOn ? 'flex' : 'none';

@@ -26,6 +26,7 @@ const {
   searchConversationsFullText,
   scanCliConversations,
   loadCliTranscript,
+  getBrainDir,
   getOrchestrationState,
   getWorkerTranscript,
   steerOrchestration,
@@ -119,18 +120,22 @@ renderer.table = function (token) {
 };
 
 renderer.code = function ({ text, lang }) {
+  const rawCode = String(text || '');
   const language = lang && hljs.getLanguage(lang) ? lang : null;
   let highlighted;
   try {
-    highlighted = language
-      ? hljs.highlight(text, { language }).value
-      : hljs.highlightAuto(text).value;
+    // Only syntax-highlight explicitly tagged blocks of reasonable size; never run highlightAuto()
+    // across all ~190 grammars synchronously on the Electron main process (can stall 300ms+ per block).
+    highlighted =
+      language && rawCode.length <= 24000
+        ? hljs.highlight(rawCode, { language, ignoreIllegals: true }).value
+        : escapeHtml(rawCode);
   } catch {
-    highlighted = escapeHtml(text);
+    highlighted = escapeHtml(rawCode);
   }
   const displayLang = escapeHtml(lang || 'text');
-  const lineCount = String(text || '').split(/\r?\n/).length;
-  const encoded = Buffer.from(text || '', 'utf8').toString('base64');
+  const lineCount = rawCode.split(/\r?\n/).length;
+  const encoded = Buffer.from(rawCode, 'utf8').toString('base64');
   return `<div class="code-block">
     <div class="code-header">
       <div class="code-header-left">
@@ -1005,38 +1010,174 @@ ipcMain.handle('workspace:resume-in-terminal', (_e, { cwd, conversationId }) => 
   return true;
 });
 
-// Conversations
+// Conversations (with bounded mtime/size-validated LRU cache & CLI tail recovery)
+const convFullCache = new Map();
+const MAX_CONV_FULL_CACHE = 8;
+
+function setConvFullCache(id, entry) {
+  if (convFullCache.has(id)) convFullCache.delete(id);
+  convFullCache.set(id, entry);
+  while (convFullCache.size > MAX_CONV_FULL_CACHE) {
+    const oldest = convFullCache.keys().next().value;
+    convFullCache.delete(oldest);
+  }
+}
+
+function invalidateConvFullCache(id) {
+  if (!id) return;
+  convFullCache.delete(id);
+  for (const [k, v] of convFullCache.entries()) {
+    if (v?.conv?.conversationId === id) convFullCache.delete(k);
+  }
+}
+
+function isStaleEmptyStreamingTail(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return false;
+  const last = messages[messages.length - 1];
+  if (!last || last.role !== 'assistant' || !last.streaming) return false;
+  const hasText = typeof last.text === 'string' && last.text.trim().length > 0;
+  const hasBlocks = Array.isArray(last.blocks) && last.blocks.length > 0;
+  return !hasText && !hasBlocks;
+}
+
+function clearStaleStreamingFlags(conv, isLiveRun) {
+  if (!conv || !Array.isArray(conv.messages) || isLiveRun) return conv;
+  let dirty = false;
+  for (const m of conv.messages) {
+    if (m && m.streaming) {
+      dirty = true;
+      break;
+    }
+  }
+  if (!dirty) return conv;
+  return {
+    ...conv,
+    messages: conv.messages.map((m) => (m && m.streaming ? { ...m, streaming: false, statusText: '' } : m))
+  };
+}
+
+function stripDuplicateToolsForIpc(conv) {
+  if (!conv || !Array.isArray(conv.messages) || conv.messages.length === 0) return conv;
+  const messages = conv.messages.map((m) => {
+    if (m && m.role === 'assistant' && Array.isArray(m.blocks) && m.blocks.length > 0 && Array.isArray(m.tools)) {
+      const { tools, _stepUsage, _stderr, ...rest } = m;
+      return rest;
+    }
+    return m;
+  });
+  return { ...conv, messages };
+}
+
 function getConversationFull(id) {
   const settings = storage.getSettings();
   const meta = storage.getConversationMeta(id);
+  const savedStat = typeof storage.getConversationFileStat === 'function' ? storage.getConversationFileStat(id) : null;
+  const hintConvId = meta?.conversationId || id;
+  const hintHasCliId = Boolean(hintConvId && /^[0-9a-f-]{20,}$/i.test(hintConvId));
+  let tpStat = null;
+  if (hintHasCliId) {
+    try {
+      const tp = path.join(getBrainDir(), hintConvId, '.system_generated', 'logs', 'transcript.jsonl');
+      const st = fs.statSync(tp);
+      tpStat = { mtimeMs: st.mtimeMs, size: st.size };
+    } catch {}
+  }
+
+  const isLiveRun = Boolean(mobileBridge?._findLiveRun(id) || (hintConvId && mobileBridge?._findLiveRun(hintConvId)));
+  const metaSig = meta
+    ? `${meta.title || ''}|${meta.pinned ? 1 : 0}|${meta.model || ''}|${meta.cwd || ''}|${meta.orchestrationMode ? 1 : 0}|${meta.updatedAt || 0}|${(meta.addDirs || []).join(',')}`
+    : '';
+  const cacheKeySig = `${savedStat?.mtimeMs || 0}:${savedStat?.size || 0}|${tpStat?.mtimeMs || 0}:${tpStat?.size || 0}|${metaSig}|${isLiveRun ? 1 : 0}`;
+
+  const cached = convFullCache.get(id);
+  if (cached && cached.sig === cacheKeySig) {
+    setConvFullCache(id, cached);
+    return cached.conv;
+  }
+
   const saved = storage.loadConversationFile(id);
   const convId = saved?.conversationId || meta?.conversationId || id;
-
-  const cliData = convId && /^[0-9a-f-]{20,}$/i.test(convId) ? loadCliTranscript(convId) : null;
+  const hasCliId = Boolean(convId && /^[0-9a-f-]{20,}$/i.test(convId));
 
   if (saved && Array.isArray(saved.messages) && saved.messages.length > 0) {
-    const cliIsNewer =
+    let cliData = null;
+    if (hasCliId) {
+      try {
+        let st = tpStat;
+        if (!st || convId !== hintConvId) {
+          const tp = path.join(getBrainDir(), convId, '.system_generated', 'logs', 'transcript.jsonl');
+          st = fs.existsSync(tp) ? fs.statSync(tp) : null;
+        }
+        if (st && st.mtimeMs > (saved.updatedAt || 0) + 2000) {
+          cliData = loadCliTranscript(convId);
+        }
+      } catch {}
+    }
+
+    const cliHasMoreMsgs = Boolean(
       cliData &&
-      cliData.messages.length > saved.messages.length &&
-      cliData.mtimeMs > (saved.updatedAt || 0) + 2000;
-    if (cliIsNewer) {
-      return {
+        cliData.messages.length > saved.messages.length &&
+        cliData.mtimeMs > (saved.updatedAt || 0) + 2000
+    );
+    const cliTail = cliData?.messages?.[cliData.messages.length - 1];
+    const cliHasCompletedTail = Boolean(
+      cliTail &&
+        cliTail.role === 'assistant' &&
+        ((typeof cliTail.text === 'string' && cliTail.text.trim().length > 0) ||
+          (Array.isArray(cliTail.blocks) && cliTail.blocks.length > 0))
+    );
+    const cliRecoversStaleStreaming = Boolean(
+      !isLiveRun &&
+        cliData &&
+        cliData.messages.length >= saved.messages.length &&
+        cliData.mtimeMs > (saved.updatedAt || 0) + 2000 &&
+        isStaleEmptyStreamingTail(saved.messages) &&
+        cliHasCompletedTail
+    );
+
+    if (cliHasMoreMsgs || cliRecoversStaleStreaming) {
+      const mergedMessages =
+        cliRecoversStaleStreaming && cliData.messages.length === saved.messages.length
+          ? [...saved.messages.slice(0, -1), cliTail]
+          : cliData.messages;
+      const recovered = {
         ...saved,
         ...(meta || {}),
         conversationId: convId,
-        messages: cliData.messages,
+        messages: mergedMessages,
         updatedAt: Math.max(saved.updatedAt || 0, cliData.mtimeMs)
       };
+      if (!isLiveRun) {
+        try {
+          storage.saveConversation(recovered);
+        } catch {}
+      }
+      const nextSavedStat = typeof storage.getConversationFileStat === 'function' ? storage.getConversationFileStat(id) : savedStat;
+      const nextMeta = storage.getConversationMeta(id) || meta;
+      const nextMetaSig = nextMeta
+        ? `${nextMeta.title || ''}|${nextMeta.pinned ? 1 : 0}|${nextMeta.model || ''}|${nextMeta.cwd || ''}|${nextMeta.orchestrationMode ? 1 : 0}|${nextMeta.updatedAt || 0}|${(nextMeta.addDirs || []).join(',')}`
+        : metaSig;
+      const nextSig = `${nextSavedStat?.mtimeMs || 0}:${nextSavedStat?.size || 0}|${tpStat?.mtimeMs || 0}:${tpStat?.size || 0}|${nextMetaSig}|${isLiveRun ? 1 : 0}`;
+      setConvFullCache(id, { sig: nextSig, conv: recovered });
+      return recovered;
     }
-    return {
-      ...saved,
-      ...(meta || {}),
-      messages: saved.messages
-    };
+
+    const result = clearStaleStreamingFlags(
+      {
+        ...saved,
+        ...(meta || {}),
+        messages: saved.messages
+      },
+      isLiveRun
+    );
+    setConvFullCache(id, { sig: cacheKeySig, conv: result });
+    return result;
   }
 
+  const cliData = hasCliId ? loadCliTranscript(convId) : null;
+
   const messages = cliData ? cliData.messages : [];
-  return {
+  const result = {
     id,
     conversationId: convId,
     title: meta?.title || (messages[0]?.text?.replace(/\s+/g, ' ').slice(0, 48) || 'CLI 对话'),
@@ -1044,11 +1185,14 @@ function getConversationFull(id) {
     cwd: meta?.cwd || cliData?.cwd || settings.cwd,
     addDirs: Array.isArray(meta?.addDirs) ? meta.addDirs : [],
     pinned: Boolean(meta?.pinned),
+    orchestrationMode: Boolean(meta?.orchestrationMode),
     source: meta?.source || 'cli',
     createdAt: meta?.createdAt || (cliData?.createdAt ? Date.parse(cliData.createdAt) || Date.now() : Date.now()),
     updatedAt: meta?.updatedAt || cliData?.mtimeMs || Date.now(),
     messages
   };
+  setConvFullCache(id, { sig: cacheKeySig, conv: result });
+  return result;
 }
 
 ipcMain.handle('conversations:list', () => {
@@ -1063,7 +1207,7 @@ ipcMain.handle('conversations:search', (_e, query) => {
 
 ipcMain.handle('conversations:get', (_e, id) => {
   if (id) activeDesktopConvId = id;
-  return getConversationFull(id);
+  return stripDuplicateToolsForIpc(getConversationFull(id));
 });
 
 ipcMain.handle('conversations:save', (_e, conv) => {
@@ -1071,19 +1215,25 @@ ipcMain.handle('conversations:save', (_e, conv) => {
     const live = mobileBridge._findLiveRun(conv.id);
     if (live && live.origin === 'mobile' && Array.isArray(live.conv?.messages)) {
       if (!Array.isArray(conv.messages) || conv.messages.length < live.conv.messages.length) {
-        return storage.getConversationMeta(conv.id) || conv;
+        return storage.getConversationMeta(conv.id) || { id: conv.id };
       }
     }
   }
-  return storage.saveConversation(conv);
+  storage.saveConversation(conv);
+  if (conv?.id) invalidateConvFullCache(conv.id);
+  // Return lightweight metadata only — never structured-clone a multi-MB messages array back over IPC!
+  return (conv?.id && storage.getConversationMeta(conv.id)) || { id: conv?.id || '' };
 });
 
 ipcMain.handle('conversations:update-meta', (_e, { id, patch }) => {
-  return storage.updateConversationMeta(id, patch || {});
+  const updated = storage.updateConversationMeta(id, patch || {});
+  invalidateConvFullCache(id);
+  return updated;
 });
 
 ipcMain.handle('conversations:delete', (_e, id) => {
   mobileBridge?.markConversationDeleted(id);
+  invalidateConvFullCache(id);
   const res = storage.deleteConversation(id);
   mobileBridge?.broadcastWs({ event: 'conversations:updated', reason: 'delete', convId: id });
   return res;
@@ -1093,6 +1243,7 @@ ipcMain.handle('conversations:batch-delete', (_e, ids) => {
   const arr = Array.isArray(ids) ? ids.filter((x) => typeof x === 'string' && x.trim()) : [];
   for (const id of arr) {
     mobileBridge?.markConversationDeleted(id);
+    invalidateConvFullCache(id);
   }
   const deleted = typeof storage.deleteConversationsBatch === 'function'
     ? storage.deleteConversationsBatch(arr)
@@ -1250,7 +1401,7 @@ ipcMain.handle('mobile:clear-blocked-ips', () => {
   return { ...res, status: mobileBridge.getStatus('') };
 });
 
-// Clipboard image save
+// Clipboard image save (return file:/// preview URL instead of multi-MB base64 dataUrl to keep conversation JSON light)
 ipcMain.handle('clipboard:save-image', (_e, { dataUrl, ext }) => {
   if (!dataUrl || typeof dataUrl !== 'string') return null;
   const match = dataUrl.match(/^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/);
@@ -1258,7 +1409,13 @@ ipcMain.handle('clipboard:save-image', (_e, { dataUrl, ext }) => {
   const detectedExt = ext || (match[1] === 'jpeg' ? 'jpg' : match[1].replace(/[^a-z0-9]/gi, '')) || 'png';
   const buf = Buffer.from(match[2], 'base64');
   const saved = storage.savePastedImage(buf, detectedExt);
-  return { ...saved, previewUrl: dataUrl };
+  const normalized = String(saved.filePath || '').replace(/\\/g, '/');
+  const encoded = normalized
+    .split('/')
+    .map((seg, idx) => (idx === 0 && /^[a-zA-Z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+    .join('/');
+  const previewUrl = encoded.startsWith('/') ? `file://${encoded}` : `file:///${encoded}`;
+  return { ...saved, previewUrl };
 });
 
 // Export conversation to Markdown
@@ -1412,12 +1569,34 @@ ipcMain.handle('app:notify', (_e, { title, body }) => {
   return true;
 });
 
-ipcMain.handle('markdown:render', (_e, text) => {
-  try {
-    return marked.parse(text || '');
-  } catch {
-    return `<p>${escapeHtml(text || '')}</p>`;
+const mainMarkdownCache = new Map();
+function renderMarkdownCached(text) {
+  const src = String(text || '');
+  if (!src) return '';
+  if (mainMarkdownCache.has(src)) {
+    const hit = mainMarkdownCache.get(src);
+    mainMarkdownCache.delete(src);
+    mainMarkdownCache.set(src, hit);
+    return hit;
   }
+  let html;
+  try {
+    html = marked.parse(src);
+  } catch {
+    html = `<p>${escapeHtml(src)}</p>`;
+  }
+  if (src.length <= 120000) {
+    while (mainMarkdownCache.size >= 250) {
+      const oldest = mainMarkdownCache.keys().next().value;
+      mainMarkdownCache.delete(oldest);
+    }
+    mainMarkdownCache.set(src, html);
+  }
+  return html;
+}
+
+ipcMain.handle('markdown:render', (_e, text) => {
+  return renderMarkdownCached(text);
 });
 
 function getMainConversationForSideChat(id) {

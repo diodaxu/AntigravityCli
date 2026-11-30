@@ -104,6 +104,54 @@
     }
   }
 
+  // Extract ONLY orchestration-relevant tools (swarm / invoke_subagent / run_workflow)
+  // so we never structured-clone a multi-MB full messages array over Electron IPC every 2.4s!
+  function extractLightOrchMessages(messages) {
+    if (!Array.isArray(messages) || messages.length === 0) return [];
+    const orchNameRe = /^(?:[a-z0-9_]+:)?(?:swarm|invoke_subagent|run_workflow)$/i;
+    const tools = [];
+    for (const msg of messages) {
+      if (!msg || msg.role !== 'assistant') continue;
+      const seen = new Set();
+      const pushIfOrch = (t) => {
+        if (!t || seen.has(t)) return;
+        seen.add(t);
+        const name = String(t.name || '').trim();
+        if (!orchNameRe.test(name)) return;
+        const p = t.parameters && typeof t.parameters === 'object' ? t.parameters : {};
+        tools.push({
+          name: name.replace(/^[a-z0-9_]+:/i, ''),
+          state: t.state || 'DONE',
+          parameters: {
+            action: p.action,
+            name: p.name,
+            title: p.title,
+            brief: typeof p.brief === 'string' ? p.brief.slice(0, 260) : undefined,
+            model: p.model,
+            workspace: p.workspace,
+            Role: p.Role,
+            TypeName: p.TypeName,
+            Model: p.Model,
+            Prompt: typeof p.Prompt === 'string' ? p.Prompt.slice(0, 260) : undefined,
+            Workspace: p.Workspace,
+            Description: p.Description,
+            ScriptPath: p.ScriptPath
+          },
+          output: typeof t.output === 'string' ? t.output.slice(0, 600) : ''
+        });
+      };
+      if (Array.isArray(msg.blocks)) {
+        for (const b of msg.blocks) {
+          if (b && b.type === 'tool' && b.tool) pushIfOrch(b.tool);
+        }
+      }
+      if (Array.isArray(msg.tools)) {
+        for (const t of msg.tools) pushIfOrch(t);
+      }
+    }
+    return tools.length > 0 ? [{ role: 'assistant', tools }] : [];
+  }
+
   AG.refreshOrchestrationBadge = async function refreshOrchestrationBadge() {
     const conv = AG.state.activeConv;
     if (!conv || typeof AG.api.getOrchestrationState !== 'function') {
@@ -116,7 +164,7 @@
     try {
       const data = await AG.api.getOrchestrationState({
         conversationId: conv.conversationId || '',
-        messages: conv.messages || [],
+        messages: extractLightOrchMessages(conv.messages),
         isRunning: AG.state.activeRuns.has(conv.id)
       });
       AG.state.orchestrationData = data;
@@ -253,7 +301,7 @@
     } else if (tab === 'orchestration') {
       const data = await AG.api.getOrchestrationState({
         conversationId: conv?.conversationId || '',
-        messages: conv?.messages || [],
+        messages: extractLightOrchMessages(conv?.messages),
         isRunning: Boolean(conv && AG.state.activeRuns.has(conv.id))
       });
       AG.state.orchestrationData = data;
@@ -975,7 +1023,8 @@
     const workers = data?.active && Array.isArray(data.members)
       ? data.members.filter((m) => m.role !== 'coordinator' && !m.isRoleWorker)
       : [];
-    if (workers.length === 0) {
+    const hasLiveWorkers = workers.some((m) => m.status === 'working');
+    if (workers.length === 0 || (!hasLiveWorkers && !AG.state.orchestrationMode)) {
       el.style.display = 'none';
       el.dataset.inlineSig = '';
       return;

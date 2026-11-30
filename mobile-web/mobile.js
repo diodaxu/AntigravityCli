@@ -5997,6 +5997,14 @@
     </div>`;
   }
 
+  function mobileMsgHasOrchTool(msg) {
+    if (!msg) return false;
+    const isOrchName = (name) => /(?:^|:)(?:swarm|invoke_subagent|run_workflow)$/i.test(String(name || '').trim());
+    if (Array.isArray(msg.tools) && msg.tools.some((t) => isOrchName(t?.name))) return true;
+    if (Array.isArray(msg.blocks) && msg.blocks.some((b) => b?.type === 'tool' && isOrchName(b.tool?.name))) return true;
+    return false;
+  }
+
   function renderInChatSubagents(stickIfNear = false, forceRender = false) {
     const inner = $('m-feed-inner');
     if (!inner) return false;
@@ -6013,8 +6021,30 @@
       return false;
     }
 
+    const members = Array.isArray(data.members) ? data.members : [];
+    const workers = [
+      ...members.filter((m) => m.role !== 'coordinator' && !m.isRoleWorker),
+      ...members.filter((m) => m.role !== 'coordinator' && m.isRoleWorker)
+    ];
+    const workflows = Array.isArray(data.workflows) ? data.workflows : [];
+    const hasLiveActivity =
+      workers.some((m) => m.status === 'working') ||
+      workflows.some((w) => /running|pending/i.test(String(w?.state || '')));
+
     const assistantRows = Array.from(inner.querySelectorAll('.msg-row.assistant'));
-    let mountTarget = assistantRows.slice().reverse().find((r) => r.querySelector(':scope > .m-streaming')) || assistantRows[assistantRows.length - 1] || null;
+    const latestRow =
+      assistantRows.slice().reverse().find((r) => r.querySelector(':scope > .m-streaming')) ||
+      assistantRows[assistantRows.length - 1] ||
+      null;
+    const latestMsgId = latestRow?.dataset.msgId || '';
+    const latestMsg = (state.activeConv?.messages || []).find((m, idx) => String(m?.id || `idx-${idx}`) === latestMsgId) || null;
+    if (!hasLiveActivity && !state.orchestrationMode && !mobileMsgHasOrchTool(latestMsg)) {
+      if (existingGlobal) existingGlobal.remove();
+      state.chatOrchSig = '';
+      return false;
+    }
+
+    let mountTarget = latestRow;
     let insertBeforeEl = null;
     if (mountTarget) {
       insertBeforeEl = mountTarget.querySelector(':scope > .m-streaming, :scope > .m-error-box, :scope > .msg-foot');
@@ -6029,12 +6059,6 @@
     state.chatOrchSig = nextSig;
 
     const shouldStick = stickIfNear && isFeedNearBottom();
-    const members = Array.isArray(data.members) ? data.members : [];
-    const workers = [
-      ...members.filter((m) => m.role !== 'coordinator' && !m.isRoleWorker),
-      ...members.filter((m) => m.role !== 'coordinator' && m.isRoleWorker)
-    ];
-    const workflows = Array.isArray(data.workflows) ? data.workflows : [];
 
     let deck = existingGlobal;
     if (!deck) {
@@ -6209,7 +6233,7 @@
     const chip = $('btn-m-orch-toggle');
     if (chip) {
       chip.classList.toggle('active', isOn);
-      chip.classList.toggle('running', Boolean(working > 0 || isSwarmActive));
+      chip.classList.toggle('running', Boolean(working > 0));
       chip.setAttribute('aria-checked', isOn ? 'true' : 'false');
     }
 
@@ -6249,7 +6273,8 @@
       const workers = isActive && Array.isArray(data.members)
         ? data.members.filter((m) => m.role !== 'coordinator' && !m.isRoleWorker)
         : [];
-      if (workers.length === 0 || renderedInChat) {
+      const hasLiveWorkers = workers.some((m) => m.status === 'working');
+      if (workers.length === 0 || renderedInChat || (!hasLiveWorkers && !isOn)) {
         workersStrip.style.display = 'none';
         workersStrip.innerHTML = '';
       } else {

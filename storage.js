@@ -79,13 +79,13 @@ function safeId(id) {
   return String(id || '').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'unknown';
 }
 
-function atomicWriteJson(filePath, data) {
+function atomicWriteJson(filePath, data, { compact = false } = {}) {
   const parent = path.dirname(filePath);
   if (!fs.existsSync(parent)) {
     fs.mkdirSync(parent, { recursive: true });
   }
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.writeFileSync(tmpPath, compact ? JSON.stringify(data) : JSON.stringify(data, null, 2), 'utf8');
   try {
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
@@ -109,19 +109,97 @@ function extractMeta(conv) {
     cwd: conv.cwd || '',
     addDirs: Array.isArray(conv.addDirs) ? conv.addDirs : [],
     pinned: Boolean(conv.pinned),
+    orchestrationMode: Boolean(conv.orchestrationMode),
     createdAt: conv.createdAt || Date.now(),
     updatedAt: conv.updatedAt || Date.now(),
     messageCount: Array.isArray(conv.messages) ? conv.messages.length : (conv.messageCount || 0)
   };
 }
 
+const MAX_PERSISTED_TOOL_OUTPUT_CHARS = 16000;
+
+function pathToLocalFileUrl(filePath) {
+  const normalized = String(filePath || '').replace(/\\/g, '/').trim();
+  if (!normalized) return '';
+  const parts = normalized.split('/');
+  const encoded = parts
+    .map((seg, idx) => (idx === 0 && /^[a-zA-Z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+    .join('/');
+  return encoded.startsWith('/') ? `file://${encoded}` : `file:///${encoded}`;
+}
+
+function sanitizeToolForDisk(tool) {
+  if (!tool || typeof tool !== 'object') return tool;
+  if (typeof tool.output === 'string' && tool.output.length > MAX_PERSISTED_TOOL_OUTPUT_CHARS) {
+    return {
+      ...tool,
+      output: `${tool.output.slice(0, MAX_PERSISTED_TOOL_OUTPUT_CHARS)}\n…（输出过长，保存时已截断）`
+    };
+  }
+  return tool;
+}
+
 function sanitizeStoredMessage(msg) {
   if (!msg || typeof msg !== 'object') return msg;
-  if (!Object.prototype.hasOwnProperty.call(msg, '_stepUsage') && !Object.prototype.hasOwnProperty.call(msg, '_stderr')) {
-    return msg;
+  const { _stepUsage, _stderr, _lastHeaderSig, ...clean } = msg;
+
+  // Replace huge inline base64 data:image previewUrls with lightweight file:/// links when file exists on disk
+  if (Array.isArray(clean.attachments) && clean.attachments.length > 0) {
+    let attChanged = false;
+    const nextAtts = clean.attachments.map((att) => {
+      if (
+        att &&
+        att.isImage &&
+        typeof att.path === 'string' &&
+        att.path &&
+        typeof att.previewUrl === 'string' &&
+        att.previewUrl.startsWith('data:')
+      ) {
+        attChanged = true;
+        return { ...att, previewUrl: pathToLocalFileUrl(att.path) };
+      }
+      return att;
+    });
+    if (attChanged) clean.attachments = nextAtts;
   }
-  const { _stepUsage, _stderr, ...clean } = msg;
+
+  // Deduplicate msg.tools vs msg.blocks[].tool on disk (eliminates ~50% JSON bloat & object duplication!)
+  if (Array.isArray(clean.blocks) && clean.blocks.length > 0) {
+    let blocksChanged = false;
+    const nextBlocks = clean.blocks.map((b) => {
+      if (b && b.type === 'tool' && b.tool) {
+        const st = sanitizeToolForDisk(b.tool);
+        if (st !== b.tool) {
+          blocksChanged = true;
+          return { ...b, tool: st };
+        }
+      }
+      return b;
+    });
+    if (blocksChanged) clean.blocks = nextBlocks;
+    delete clean.tools;
+  } else if (Array.isArray(clean.tools) && clean.tools.length > 0) {
+    clean.tools = clean.tools.map(sanitizeToolForDisk);
+  }
   return clean;
+}
+
+function hydrateStoredMessage(msg) {
+  if (!msg || typeof msg !== 'object') return msg;
+  if (msg.role === 'assistant' && Array.isArray(msg.blocks) && msg.blocks.length > 0) {
+    // Reconstruct msg.tools as shared references to block.tool so callers expecting msg.tools work with zero duplicate allocation
+    const blockTools = [];
+    for (const b of msg.blocks) {
+      if (b && b.type === 'tool' && b.tool) blockTools.push(b.tool);
+    }
+    if (!Array.isArray(msg.tools) || msg.tools.length === 0) {
+      msg.tools = blockTools;
+    } else if (blockTools.length > 0 && msg.tools.length === blockTools.length) {
+      // Unify legacy on-disk duplicate copies to share block.tool references
+      msg.tools = blockTools;
+    }
+  }
+  return msg;
 }
 
 function isPathInsideDir(targetPath, baseDir) {
@@ -349,11 +427,27 @@ class StorageManager {
     return this.state.conversationMeta;
   }
 
+  getConversationFileStat(id) {
+    const filePath = this._convFilePath(id);
+    try {
+      const st = fs.statSync(filePath);
+      return { exists: true, mtimeMs: st.mtimeMs, size: st.size };
+    } catch {
+      return { exists: false, mtimeMs: 0, size: 0 };
+    }
+  }
+
   loadConversationFile(id) {
     const filePath = this._convFilePath(id);
     if (!fs.existsSync(filePath)) return null;
     try {
-      return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (parsed && Array.isArray(parsed.messages)) {
+        for (let i = 0; i < parsed.messages.length; i++) {
+          hydrateStoredMessage(parsed.messages[i]);
+        }
+      }
+      return parsed;
     } catch {
       return null;
     }
@@ -374,7 +468,7 @@ class StorageManager {
     };
     this.state.conversationMeta[conv.id] = extractMeta(merged);
     if (Array.isArray(merged.messages)) {
-      atomicWriteJson(this._convFilePath(conv.id), merged);
+      atomicWriteJson(this._convFilePath(conv.id), merged, { compact: true });
     }
     this.scheduleSaveState(120);
     return merged;
@@ -382,7 +476,6 @@ class StorageManager {
 
   updateConversationMeta(id, patch) {
     if (!id) return null;
-    const existingFile = this.loadConversationFile(id);
     const existingMeta = this.state.conversationMeta[id] || {};
     const mergedMeta = {
       ...existingMeta,
@@ -390,13 +483,7 @@ class StorageManager {
       id
     };
     this.state.conversationMeta[id] = extractMeta(mergedMeta);
-    if (existingFile) {
-      const updatedFile = { ...existingFile, ...patch, id };
-      try {
-        atomicWriteJson(this._convFilePath(id), updatedFile);
-      } catch {}
-    }
-    this.saveStateNow();
+    this.scheduleSaveState(120);
     return this.state.conversationMeta[id];
   }
 

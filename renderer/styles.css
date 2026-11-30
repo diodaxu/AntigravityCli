@@ -674,6 +674,7 @@ html, body {
   border-top-color: var(--accent);
   border-radius: 50%;
   animation: spin 0.75s linear infinite;
+  will-change: transform;
 }
 
 .conv-unread-dot {
@@ -1068,6 +1069,7 @@ html, body {
   background: var(--accent);
   box-shadow: 0 0 8px rgba(99, 102, 241, 0.8);
   animation: pulse 1.2s infinite;
+  will-change: opacity;
 }
 
 @keyframes pulse {
@@ -1387,7 +1389,6 @@ mark.find-highlight.active {
 .msg-row {
   display: flex;
   gap: 12px;
-  animation: fadeIn 0.15s ease;
   content-visibility: auto;
   contain-intrinsic-size: auto 120px;
 }
@@ -1603,6 +1604,49 @@ mark.find-highlight.active {
 }
 
 /* Tool Cards */
+/* History Window Banner for Giant Conversations */
+.history-window-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-surface);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.history-window-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.history-win-btn {
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.history-win-btn:hover {
+  background: var(--bg-surface-hover);
+}
+
+.history-win-btn.primary {
+  border-color: rgba(99, 102, 241, 0.45);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
 /* Live Task Steps Checklist Card */
 .task-steps-card {
   border: 1px solid rgba(99, 102, 241, 0.28);
@@ -2408,6 +2452,7 @@ mark.find-highlight.active {
   border-radius: 50%;
   background: var(--accent);
   animation: bounce 1.2s infinite ease-in-out;
+  will-change: transform, opacity;
 }
 .typing-dots span:nth-child(2) { animation-delay: 0.16s; }
 .typing-dots span:nth-child(3) { animation-delay: 0.32s; }
@@ -6149,19 +6194,19 @@ button.orch-file-chip.clickable:hover {
   border-radius: 50%;
   background: var(--success);
   flex-shrink: 0;
-  box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.55);
-  animation: sidechatPulse 1.6s infinite;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.55);
+  animation: sidechatPulse 1.6s infinite ease-in-out;
+  will-change: transform, opacity;
 }
 
 @keyframes sidechatPulse {
-  0% {
-    box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.55);
+  0%, 100% {
+    transform: scale(1);
+    opacity: 1;
   }
-  70% {
-    box-shadow: 0 0 0 6px rgba(34, 197, 94, 0);
-  }
-  100% {
-    box-shadow: 0 0 0 0 rgba(34, 197, 94, 0);
+  50% {
+    transform: scale(1.25);
+    opacity: 0.5;
   }
 }
 

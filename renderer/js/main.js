@@ -46,18 +46,24 @@
   function syncLiveTicker() {
     if (AG.state.activeRuns.size > 0 && !liveTickInterval) {
       liveTickInterval = setInterval(() => {
+        if (document.hidden) return;
         const activeConv = AG.state.activeConv;
         const runCtx = activeConv ? AG.state.activeRuns.get(activeConv.id) : null;
         if (runCtx) {
           AG.els.runTimerBadge.textContent = `${((Date.now() - runCtx.startedAt) / 1000).toFixed(1)}s`;
-          AG.els.messagesInner.querySelectorAll('.tool-duration[data-tool-started]').forEach((el) => {
-            const st = Number(el.dataset.toolStarted);
-            if (st > 0) {
-              el.textContent = `${((Date.now() - st) / 1000).toFixed(1)}s`;
-            }
-          });
+          const activeRow = runCtx.msg?.id
+            ? AG.els.messagesInner.querySelector(`.msg-row.assistant[data-msg-id="${CSS.escape(runCtx.msg.id)}"]`)
+            : null;
+          if (activeRow) {
+            activeRow.querySelectorAll('.tool-duration[data-tool-started]').forEach((el) => {
+              const st = Number(el.dataset.toolStarted);
+              if (st > 0) {
+                el.textContent = `${((Date.now() - st) / 1000).toFixed(1)}s`;
+              }
+            });
+          }
         }
-      }, 200);
+      }, 500);
     } else if (AG.state.activeRuns.size === 0 && liveTickInterval) {
       clearInterval(liveTickInterval);
       liveTickInterval = null;
@@ -80,10 +86,11 @@
   function scheduleIncrementalPatch(runCtx) {
     if (!AG.state.activeConv || AG.state.activeConv.id !== runCtx.convId) return;
     runCtx.dirty = true;
+    if (document.hidden) return;
     if (runCtx.rafId || runCtx.renderTimer) return;
     const now = performance.now();
     const elapsed = now - (runCtx.lastPatchAt || 0);
-    const waitMs = elapsed >= 50 ? 0 : Math.max(0, 50 - elapsed);
+    const waitMs = elapsed >= 100 ? 0 : Math.max(0, 100 - elapsed);
     const queueFrame = () => {
       runCtx.rafId = requestAnimationFrame(async () => {
         runCtx.rafId = null;
@@ -162,39 +169,87 @@
     AG.els.promptInput.focus();
   };
 
+  let openConvGen = 0;
+  let openingConvId = '';
+
+  function hydrateConvMessages(conv) {
+    if (!conv || !Array.isArray(conv.messages)) return conv;
+    for (const m of conv.messages) {
+      if (m && m.role === 'assistant' && Array.isArray(m.blocks) && m.blocks.length > 0) {
+        const blockTools = [];
+        for (const b of m.blocks) {
+          if (b && b.type === 'tool' && b.tool) blockTools.push(b.tool);
+        }
+        if (!Array.isArray(m.tools) || m.tools.length === 0 || m.tools.length === blockTools.length) {
+          m.tools = blockTools;
+        }
+      }
+    }
+    return conv;
+  }
+
+  function prepareConvForSave(conv) {
+    if (!conv || !Array.isArray(conv.messages)) return conv;
+    return {
+      ...conv,
+      messages: conv.messages.map((m) => {
+        if (!m || typeof m !== 'object') return m;
+        if (m.role === 'assistant' && Array.isArray(m.blocks) && m.blocks.length > 0) {
+          const { tools, _stepUsage, _stderr, _lastHeaderSig, ...rest } = m;
+          return rest;
+        }
+        if (Object.prototype.hasOwnProperty.call(m, '_stepUsage') || Object.prototype.hasOwnProperty.call(m, '_stderr') || Object.prototype.hasOwnProperty.call(m, '_lastHeaderSig')) {
+          const { _stepUsage, _stderr, _lastHeaderSig, ...rest } = m;
+          return rest;
+        }
+        return m;
+      })
+    };
+  }
+
   AG.openConversation = async function openConversation(id) {
-    if (AG.state.activeConv?.id === id) return;
+    if (!id || AG.state.activeConv?.id === id) return;
+    if (openingConvId === id) return;
+    const myGen = ++openConvGen;
+    openingConvId = id;
     AG.saveCurrentDraft();
     AG.closeFindBar();
     AG.state.unreadConvIds.delete(id);
 
-    const runningCtx = AG.state.activeRuns.get(id);
-    const conv = runningCtx ? runningCtx.conv : await AG.api.getConversation(id);
-    if (!conv) return;
+    try {
+      const runningCtx = AG.state.activeRuns.get(id);
+      const conv = runningCtx ? runningCtx.conv : hydrateConvMessages(await AG.api.getConversation(id));
+      if (!conv || myGen !== openConvGen) return;
 
-    AG.state.activeConv = conv;
-    AG.state.orchestrationData = null;
-    AG.state.orchRenderSig = '';
-    // Isolate orchestrationMode per conversation so historical normal chats never auto-wrap in /swarm
-    AG.state.orchestrationMode = Boolean(conv.orchestrationMode);
-    if (conv.cwd) {
-      AG.state.skills = await AG.api.listSkills(conv.cwd);
+      AG.state.activeConv = conv;
+      AG.state.orchestrationData = null;
+      AG.state.orchRenderSig = '';
+      // Isolate orchestrationMode per conversation so historical normal chats never auto-wrap in /swarm
+      AG.state.orchestrationMode = Boolean(conv.orchestrationMode);
+      if (conv.cwd) {
+        const skills = await AG.api.listSkills(conv.cwd);
+        if (myGen !== openConvGen) return;
+        AG.state.skills = skills;
+      }
+      AG.restoreDraft(conv.id);
+      AG.updateComposerControls();
+      AG.renderConversationList();
+      await AG.renderAllMessages(true);
+      if (myGen !== openConvGen) return;
+      AG.scrollToBottom(false);
+      AG.refreshWorkspaceGitBadge();
+      AG.refreshOrchestrationBadge();
+      AG.onMainConversationChangedForSideChat?.();
+      if (AG.state.inspectorOpen) AG.refreshInspector();
+    } finally {
+      if (openingConvId === id) openingConvId = '';
     }
-    AG.restoreDraft(conv.id);
-    AG.updateComposerControls();
-    AG.renderConversationList();
-    await AG.renderAllMessages(true);
-    AG.scrollToBottom(false);
-    AG.refreshWorkspaceGitBadge();
-    AG.refreshOrchestrationBadge();
-    AG.onMainConversationChangedForSideChat?.();
-    if (AG.state.inspectorOpen) AG.refreshInspector();
   };
 
   async function persistConversation(conv) {
     if (!conv) return;
     conv.updatedAt = Date.now();
-    await AG.api.saveConversation(conv);
+    await AG.api.saveConversation(prepareConvForSave(conv));
     await AG.refreshConversationList();
   }
 
@@ -538,7 +593,7 @@
       messages: sliced
     };
 
-    await AG.api.saveConversation(forked);
+    await AG.api.saveConversation(prepareConvForSave(forked));
     await AG.refreshConversationList();
     await AG.openConversation(forked.id);
     AG.els.promptInput.focus();
@@ -625,7 +680,6 @@
               blocks.push(textBlock);
             }
             textBlock.text += su.text_delta;
-            msg.text = AG.getAssistantPlainMarkdown(msg);
             msg.statusText = '正在输出...';
           } else if (su.state === 'ACTIVE') {
             msg.statusText = '模型思考中...';
@@ -646,6 +700,10 @@
           scheduleIncrementalPatch(runCtx);
         } else if (su.step_type === 'tool') {
           const stepIdx = su.step_index;
+          const clipOut = (raw) => {
+            if (typeof raw !== 'string') return '';
+            return raw.length > 24000 ? `${raw.slice(0, 24000)}\n…（输出过长，已截断预览）` : raw;
+          };
           let tool = msg.tools.find((t) => t.stepIndex === stepIdx);
           if (!tool) {
             tool = {
@@ -653,7 +711,7 @@
               name: su.tool_name || su.tool_info?.name || 'tool',
               state: su.state || 'ACTIVE',
               parameters: su.tool_info?.parameters || null,
-              output: su.tool_info?.output || '',
+              output: clipOut(su.tool_info?.output || ''),
               duration: su.duration_seconds || null,
               startedAt: Date.now(),
               _rev: 1
@@ -663,7 +721,7 @@
           } else {
             tool.state = su.state || tool.state;
             if (su.tool_info?.parameters) tool.parameters = su.tool_info.parameters;
-            if (su.tool_info?.output) tool.output = su.tool_info.output;
+            if (su.tool_info?.output) tool.output = clipOut(su.tool_info.output);
             if (su.duration_seconds) tool.duration = su.duration_seconds;
             tool._rev = (tool._rev || 0) + 1;
           }
@@ -727,10 +785,12 @@
 
       msg.streaming = false;
       msg.statusText = '';
+      msg.text = AG.getAssistantPlainMarkdown(msg);
       if (!msg.duration) {
         msg.duration = (Date.now() - runCtx.startedAt) / 1000;
       }
       delete msg._stepUsage;
+      delete msg._lastHeaderSig;
 
       if (result?.cancelled) {
         for (const t of msg.tools || []) {
@@ -2113,6 +2173,13 @@
         return;
       }
 
+      const loadOlderBtn = e.target.closest('[data-load-older]');
+      if (loadOlderBtn) {
+        const val = loadOlderBtn.dataset.loadOlder;
+        await AG.loadOlderMessages(val === 'all' ? 'all' : Number(val));
+        return;
+      }
+
       const stepsToggle = e.target.closest('[data-toggle-steps]');
       if (stepsToggle) {
         const card = stepsToggle.closest('.task-steps-card');
@@ -2132,7 +2199,10 @@
         if (stack) {
           const collapsed = stack.classList.toggle('stack-collapsed');
           stack.dataset.userToggled = '1';
-          const count = stack.querySelectorAll(':scope > .tool-card').length;
+          if (!collapsed && typeof AG.ensureToolStackPopulated === 'function') {
+            AG.ensureToolStackPopulated(stack);
+          }
+          const count = Number(stack.dataset.toolCount) || stack.querySelectorAll(':scope > .tool-card').length;
           const btn = stack.querySelector('.stack-btn');
           const isQuiet = stack.classList.contains('is-quiet');
           if (btn) btn.textContent = collapsed ? (isQuiet ? '查看细节' : `展开 ${count} 步`) : '收起';
@@ -2143,6 +2213,9 @@
       const groupToggle = e.target.closest('[data-toggle-group]');
       if (groupToggle) {
         const stack = groupToggle.closest('.tools-stack');
+        if (stack && typeof AG.ensureToolStackPopulated === 'function') {
+          AG.ensureToolStackPopulated(stack);
+        }
         const expand = groupToggle.dataset.toggleGroup === 'expand';
         stack?.querySelectorAll('.tool-card').forEach((card) => {
           if (expand) AG.ensureToolDetailsPopulated(card);
@@ -2166,7 +2239,11 @@
       const thinkingHeader = e.target.closest('.thinking-header');
       if (thinkingHeader) {
         const card = thinkingHeader.parentElement;
-        const nextOpen = card.classList.toggle('open');
+        const nextOpen = !card.classList.contains('open');
+        if (nextOpen && typeof AG.ensureThinkingBodyPopulated === 'function') {
+          AG.ensureThinkingBodyPopulated(card);
+        }
+        card.classList.toggle('open', nextOpen);
         thinkingHeader.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
         return;
       }
@@ -2909,6 +2986,15 @@
 
     AG.api.onChatEvent(handleChatEvent);
 
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      const activeId = AG.state.activeConv?.id;
+      const runCtx = activeId ? AG.state.activeRuns.get(activeId) : null;
+      if (runCtx && runCtx.dirty) {
+        scheduleIncrementalPatch(runCtx);
+      }
+    });
+
     if (typeof AG.api.onModelsUpdated === 'function') {
       AG.api.onModelsUpdated(({ models, agyVersion } = {}) => {
         if (Array.isArray(models) && models.length > 0) {
@@ -3040,7 +3126,7 @@
             if (!evt.cancelled) AG.refreshQuota(false);
           } else if (matchesActiveDesktopConv(evt.convId, evt.conversationId)) {
             // Fallback reload if Desktop missed mobile:run-started
-            const fresh = await AG.api.getConversation(AG.state.activeConv.id);
+            const fresh = hydrateConvMessages(await AG.api.getConversation(AG.state.activeConv.id));
             if (fresh) {
               AG.state.activeConv = fresh;
               AG.updateComposerControls();
