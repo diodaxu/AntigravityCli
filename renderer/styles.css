@@ -1603,10 +1603,269 @@ mark.find-highlight.active {
 }
 
 /* Tool Cards */
+/* Live Task Steps Checklist Card */
+.task-steps-card {
+  border: 1px solid rgba(99, 102, 241, 0.28);
+  border-radius: var(--radius-md);
+  background: linear-gradient(180deg, rgba(99, 102, 241, 0.06) 0%, var(--bg-surface) 100%);
+  overflow: hidden;
+  transition: border-color 0.2s ease;
+}
+
+.task-steps-card.is-complete {
+  border-color: rgba(34, 197, 94, 0.3);
+  background: linear-gradient(180deg, rgba(34, 197, 94, 0.05) 0%, var(--bg-surface) 100%);
+}
+
+.ts-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.ts-header:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.ts-head-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.ts-head-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+
+.task-steps-card.is-complete .ts-head-icon {
+  color: var(--success);
+}
+
+.ts-head-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ts-head-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid rgba(99, 102, 241, 0.28);
+}
+
+.ts-head-pill.is-done {
+  background: var(--success-soft);
+  color: var(--success);
+  border-color: rgba(34, 197, 94, 0.3);
+}
+
+.ts-head-pill.is-fail {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: rgba(239, 68, 68, 0.3);
+}
+
+.ts-toggle-btn {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ts-toggle-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.ts-progress-track {
+  height: 2.5px;
+  width: 100%;
+  background: rgba(148, 163, 184, 0.14);
+  overflow: hidden;
+}
+
+.ts-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #6366f1, #38bdf8);
+  transition: width 0.28s ease;
+}
+
+.ts-progress-fill.is-done {
+  background: linear-gradient(90deg, #22c55e, #34d399);
+}
+
+.ts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px 8px;
+}
+
+.task-steps-card.collapsed .ts-list {
+  display: none;
+}
+
+.ts-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.ts-item.st-in_progress {
+  background: rgba(99, 102, 241, 0.1);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.ts-item.st-done {
+  color: var(--text-primary);
+}
+
+.ts-item.st-pending {
+  color: var(--text-muted);
+}
+
+.ts-item.st-skipped {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
+.ts-item.st-failed {
+  background: rgba(239, 68, 68, 0.08);
+  color: var(--danger, #f87171);
+}
+
+.ts-icon {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.ts-icon.st-done {
+  background: rgba(34, 197, 94, 0.18);
+  color: var(--success, #22c55e);
+}
+
+.ts-icon.st-running {
+  background: rgba(99, 102, 241, 0.16);
+}
+
+.ts-spin {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid rgba(129, 140, 248, 0.28);
+  border-top-color: #818cf8;
+  animation: spin 0.8s linear infinite;
+}
+
+.ts-icon.st-paused {
+  border: 2px solid #818cf8;
+  background: rgba(129, 140, 248, 0.35);
+}
+
+.ts-icon.st-pending {
+  border: 1.5px solid var(--text-muted);
+  opacity: 0.48;
+}
+
+.ts-icon.st-failed {
+  background: rgba(239, 68, 68, 0.18);
+  color: var(--danger, #ef4444);
+}
+
+.ts-icon.st-skipped {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text-muted);
+}
+
+.ts-idx {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  min-width: 15px;
+  flex-shrink: 0;
+}
+
+.ts-title {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.ts-badge {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.ts-badge.st-running {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.ts-badge.st-failed {
+  background: rgba(239, 68, 68, 0.18);
+  color: var(--danger, #f87171);
+}
+
+.ts-badge.st-skipped {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text-muted);
+}
+
 .tools-stack {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.tools-stack.is-quiet.stack-collapsed .tool-group-bar {
+  padding: 4px 9px;
+  background: transparent;
+  border-color: rgba(148, 163, 184, 0.18);
+  opacity: 0.72;
+  transition: opacity 0.15s ease, background 0.15s ease;
+}
+
+.tools-stack.is-quiet.stack-collapsed .tool-group-bar:hover {
+  opacity: 1;
+  background: var(--bg-surface);
+}
+
+.tools-stack.is-quiet.stack-collapsed .tool-group-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 
 .tools-stack.stack-collapsed > .tool-card {

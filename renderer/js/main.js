@@ -667,7 +667,16 @@
             if (su.duration_seconds) tool.duration = su.duration_seconds;
             tool._rev = (tool._rev || 0) + 1;
           }
-          msg.statusText = su.state === 'ACTIVE' ? `正在执行 ${tool.name}...` : '分析工具结果...';
+          const latestStepsInfo = typeof AG.getLatestMessageSteps === 'function' ? AG.getLatestMessageSteps(msg) : null;
+          const stepStatusTxt = latestStepsInfo ? AG.formatActiveStepStatusText(latestStepsInfo.steps) : '';
+          if (stepStatusTxt) {
+            msg.statusText = stepStatusTxt;
+          } else if (su.state === 'ACTIVE') {
+            const cat = AG.getToolCategory ? AG.getToolCategory(tool.name) : null;
+            msg.statusText = cat && cat.label && cat.label !== '工具' ? `正在执行${cat.label}操作…` : `正在执行 ${tool.name}...`;
+          } else {
+            msg.statusText = '整理结果中…';
+          }
           scheduleIncrementalPatch(runCtx);
           if (/swarm|invoke_subagent|run_workflow/i.test(tool.name || '') && AG.state.activeConv?.id === convId) {
             scheduleStreamOrchRefresh();
@@ -2104,6 +2113,19 @@
         return;
       }
 
+      const stepsToggle = e.target.closest('[data-toggle-steps]');
+      if (stepsToggle) {
+        const card = stepsToggle.closest('.task-steps-card');
+        if (card) {
+          const collapsed = card.classList.toggle('collapsed');
+          const hdr = card.querySelector('.ts-header');
+          if (hdr) hdr.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+          const btn = card.querySelector('.ts-toggle-btn');
+          if (btn) btn.textContent = collapsed ? '展开' : '收起';
+        }
+        return;
+      }
+
       const stackToggle = !e.target.closest('.detail-btn') ? e.target.closest('[data-toggle-stack]') : null;
       if (stackToggle) {
         const stack = stackToggle.closest('.tools-stack');
@@ -2112,7 +2134,8 @@
           stack.dataset.userToggled = '1';
           const count = stack.querySelectorAll(':scope > .tool-card').length;
           const btn = stack.querySelector('.stack-btn');
-          if (btn) btn.textContent = collapsed ? `展开 ${count} 步` : '收起步骤';
+          const isQuiet = stack.classList.contains('is-quiet');
+          if (btn) btn.textContent = collapsed ? (isQuiet ? '查看细节' : `展开 ${count} 步`) : '收起';
         }
         return;
       }

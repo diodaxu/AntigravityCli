@@ -139,6 +139,7 @@
     voiceRec: null,
     pendingSharePayload: null,
     userToggledStacks: new Map(),
+    userCollapsedSteps: new Set(),
     orchStripExpanded: true,
     activeWorkerInspect: null,
     expandedInlineWorkers: new Set(),
@@ -3415,6 +3416,101 @@
     return `${s.length}:${h >>> 0}`;
   }
 
+  function isUpdateStepsTool(tool) {
+    return /^(?:[a-z0-9_]+:)?update_steps$/i.test(String(tool?.name || '').trim());
+  }
+
+  function extractMobileStepsFromTool(tool) {
+    if (!tool || !isUpdateStepsTool(tool)) return null;
+    let params = tool.parameters;
+    if (typeof params === 'string') {
+      try { params = JSON.parse(params); } catch { return null; }
+    }
+    if (!params || typeof params !== 'object') return null;
+    let rawSteps = params.steps;
+    if (typeof rawSteps === 'string') {
+      try { rawSteps = JSON.parse(rawSteps); } catch { return null; }
+    }
+    if (!Array.isArray(rawSteps) || rawSteps.length === 0) return null;
+    const valid = new Set(['done', 'in_progress', 'pending', 'failed', 'skipped']);
+    const out = rawSteps
+      .filter((s) => s && typeof s === 'object' && String(s.title || '').trim())
+      .map((s) => {
+        const st = String(s.status || 'pending').toLowerCase().trim();
+        return { title: String(s.title || '').trim(), status: valid.has(st) ? st : 'pending' };
+      });
+    return out.length > 0 ? out : null;
+  }
+
+  function getLatestMobileMessageSteps(msg, blocks) {
+    let latest = null;
+    let firstIdx = -1;
+    for (let i = 0; i < blocks.length; i++) {
+      if (blocks[i]?.type !== 'tool') continue;
+      const steps = extractMobileStepsFromTool(blocks[i].tool);
+      if (steps) {
+        if (firstIdx < 0) firstIdx = i;
+        latest = steps;
+      }
+    }
+    if (!latest && Array.isArray(msg?.tools)) {
+      for (const t of msg.tools) {
+        const steps = extractMobileStepsFromTool(t);
+        if (steps) latest = steps;
+      }
+    }
+    return latest ? { steps: latest, firstIdx } : null;
+  }
+
+  function renderMobileTaskStepsCard(steps, blockKey, isStreaming, isCollapsed, sig) {
+    const total = steps.length;
+    const doneCnt = steps.filter((s) => s.status === 'done').length;
+    const skippedCnt = steps.filter((s) => s.status === 'skipped').length;
+    const failedCnt = steps.filter((s) => s.status === 'failed').length;
+    const inProgCnt = steps.filter((s) => s.status === 'in_progress').length;
+    const completedCnt = doneCnt + skippedCnt;
+    const allDone = completedCnt >= total && failedCnt === 0 && inProgCnt === 0;
+    const pct = total > 0 ? Math.round((completedCnt / total) * 100) : 0;
+    const headTitle = allDone ? '执行步骤' : isStreaming && inProgCnt > 0 ? '正在执行' : '执行步骤';
+    const pillTxt = allDone
+      ? `已完成 ${total}/${total}`
+      : failedCnt > 0
+      ? `已完成 ${completedCnt}/${total} · ${failedCnt} 异常`
+      : `已完成 ${completedCnt}/${total}`;
+    const rows = steps
+      .map((s, idx) => {
+        const st = s.status;
+        let icon = '<span class="m-ts-icon st-pending"></span>';
+        let badge = '';
+        if (st === 'done') icon = '<span class="m-ts-icon st-done">✓</span>';
+        else if (st === 'in_progress') {
+          icon = isStreaming
+            ? '<span class="m-ts-icon st-running"><span class="m-ts-spin"></span></span>'
+            : '<span class="m-ts-icon st-paused"></span>';
+          badge = `<span class="m-ts-badge st-running">${isStreaming ? '进行中' : '未完结'}</span>`;
+        } else if (st === 'failed') {
+          icon = '<span class="m-ts-icon st-failed">✕</span>';
+          badge = '<span class="m-ts-badge st-failed">失败</span>';
+        } else if (st === 'skipped') {
+          icon = '<span class="m-ts-icon st-skipped">—</span>';
+          badge = '<span class="m-ts-badge st-skipped">已跳过</span>';
+        }
+        return `<div class="m-ts-item st-${esc(st)}">${icon}<span class="m-ts-idx">${idx + 1}.</span><span class="m-ts-title">${esc(s.title)}</span>${badge}</div>`;
+      })
+      .join('');
+    return `<div class="m-task-steps-card${allDone ? ' is-complete' : ''}${isCollapsed ? ' collapsed' : ''}" data-steps-key="${esc(blockKey)}" data-block-key="${esc(blockKey)}" data-block-sig="${esc(sig)}">
+      <div class="m-ts-head" data-toggle-steps="1">
+        <div class="m-ts-head-left">
+          <span class="m-ts-title-hdr">${esc(headTitle)}</span>
+          <span class="m-ts-pill${allDone ? ' is-done' : failedCnt > 0 ? ' is-fail' : ''}">${esc(pillTxt)}</span>
+        </div>
+        <button class="m-ts-toggle" data-toggle-steps="1" type="button">${isCollapsed ? '展开' : '收起'}</button>
+      </div>
+      <div class="m-ts-track"><div class="m-ts-fill${allDone ? ' is-done' : ''}" style="width:${pct}%"></div></div>
+      <div class="m-ts-list">${rows}</div>
+    </div>`;
+  }
+
   function buildBlockSegments(msg, openKeys) {
     const blocks = Array.isArray(msg.blocks) && msg.blocks.length > 0
       ? msg.blocks
@@ -3422,88 +3518,144 @@
       ? [{ type: 'text', text: msg.text }]
       : [];
 
+    const defaultShowTools = Boolean(state.settings?.showToolSteps);
+    const stepsInfo = getLatestMobileMessageSteps(msg, blocks);
     const segments = [];
+    let stepsEmitted = false;
+
+    const pushStepsSeg = () => {
+      if (!stepsInfo || stepsEmitted) return;
+      stepsEmitted = true;
+      const stepsKey = `${msg.id || 'm'}-steps`;
+      const isCollapsed = state.userCollapsedSteps.has(stepsKey);
+      const sig = `${msg.streaming ? 1 : 0}|${isCollapsed ? 1 : 0}|` + stepsInfo.steps.map((s) => `${s.status}:${s.title}`).join('||');
+      segments.push({
+        key: stepsKey,
+        sig,
+        renderHtml: () => renderMobileTaskStepsCard(stepsInfo.steps, stepsKey, Boolean(msg.streaming), isCollapsed, sig)
+      });
+    };
+
+    const pushThinkSeg = (cardKey, textVal, previewSource, thinkCount) => {
+      const sig = `${thinkCount}|${fastTextSig(textVal)}`;
+      segments.push({
+        key: cardKey,
+        sig,
+        renderHtml: (localOpenKeys) => {
+          const keys = localOpenKeys || openKeys;
+          const isOpen = keys && keys.has(cardKey);
+          const rawPrev = previewSource || textVal;
+          const prev = rawPrev.replace(/\s+/g, ' ').slice(0, 50);
+          return `<div class="think-card${isOpen ? ' open' : ''}" data-card-key="${esc(cardKey)}" data-block-key="${esc(cardKey)}" data-block-sig="${esc(sig)}">
+            <div class="think-head">
+              <span class="think-title">${thinkCount > 1 ? `思考过程 (${thinkCount} 段)` : '思考过程'}</span>
+              <span class="think-prev">${esc(prev)}${rawPrev.length > 50 ? '…' : ''}</span>
+            </div>
+            <div class="think-body">${esc(textVal)}</div>
+          </div>`;
+        }
+      });
+    };
+
+    const pushToolGroupSeg = (stackKey, group, quiet) => {
+      const isExpanded = state.userToggledStacks.has(stackKey)
+        ? Boolean(state.userToggledStacks.get(stackKey))
+        : defaultShowTools;
+      const sig = `${quiet ? 1 : 0}|${isExpanded ? 1 : 0}|` + group.map(({ tool: t }) => `${t.name || ''}:${t.state || ''}:${t.duration || 0}:${(t.output || '').length}`).join(',');
+      segments.push({
+        key: stackKey,
+        sig,
+        renderHtml: (localOpenKeys) => {
+          const keys = localOpenKeys || openKeys;
+          const hasActive = group.some((g) => g.tool.state === 'ACTIVE');
+          const collapse = !isExpanded;
+          const cardsHtml = group
+            .map(({ tool: t, bIdx }) => {
+              const c = toolCat(t.name);
+              const isAct = t.state === 'ACTIVE';
+              const cardKey = `${msg.id || 'm'}-tool-${bIdx}`;
+              const isOpen = keys && keys.has(cardKey);
+              const diff = buildToolDiff(t);
+              const toolFile = t.parameters && typeof t.parameters === 'object' ? (t.parameters.Path || t.parameters.TargetFile || '') : '';
+              const previewBtn = toolFile
+                ? `<button class="tool-preview-btn" data-preview-file="${esc(toolFile)}" type="button">预览</button>`
+                : '';
+              const params = !diff && t.parameters ? `<pre>${esc(JSON.stringify(t.parameters, null, 2).slice(0, 1500))}</pre>` : '';
+              const output = t.output ? `<div style="margin-top:6px;opacity:.85">${esc(String(t.output).slice(0, 2000))}</div>` : '';
+              return `<div class="tool-card${isOpen ? ' open' : ''}" data-card-key="${esc(cardKey)}">
+                <div class="tool-head">
+                  ${isAct ? '<span class="tool-spin"></span>' : '<span class="tool-done">✓</span>'}
+                  <span class="tool-badge ${c.cls}">${c.lbl}</span>
+                  <span class="tool-name">${esc(t.name || 'tool')}</span>
+                  <span class="tool-sum">${esc(toolSummary(t))}</span>
+                  ${previewBtn}
+                  ${t.duration ? `<span class="tool-dur">${t.duration.toFixed(1)}s</span>` : ''}
+                </div>
+                <div class="tool-body">${diff}${params}${output || '（无输出）'}</div>
+              </div>`;
+            })
+            .join('');
+          const lastT = group[group.length - 1]?.tool;
+          const lastSum = lastT ? toolSummary(lastT) : '';
+          const barTitle = quiet
+            ? hasActive
+              ? `底层操作执行中 (${group.length}${lastSum ? ` · ${lastSum.slice(0, 20)}` : ''})…`
+              : `底层操作 · ${group.length} 项`
+            : hasActive
+            ? `⏳ 正在执行工具 (${group.length}${lastSum ? ` · ${lastSum.slice(0, 22)}` : ''})…`
+            : `🔧 已执行 ${group.length} 个工具步骤`;
+          const bar = `<div class="tool-stack-bar" data-toggle-stack="1" style="cursor:pointer">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(barTitle)}</span>
+            <button class="tool-stack-btn" data-toggle-stack="1" type="button">${collapse ? (quiet ? '查看细节' : hasActive ? '查看步骤' : `展开 ${group.length} 步`) : '收起'}</button>
+          </div>`;
+          return `<div class="tool-stack${quiet ? ' is-quiet' : ''}${collapse ? ' collapsed' : ''}" data-stack-key="${esc(stackKey)}" data-block-key="${esc(stackKey)}" data-block-sig="${esc(sig)}">${bar}${cardsHtml}</div>`;
+        }
+      });
+    };
+
     let i = 0;
     while (i < blocks.length) {
       const b = blocks[i];
-      if (b.type === 'tool') {
-        const groupStart = i;
-        const group = [];
-        while (i < blocks.length && blocks[i].type === 'tool') {
-          group.push({ tool: blocks[i].tool || {}, bIdx: i });
+      if (!defaultShowTools && (b.type === 'thinking' || b.type === 'tool')) {
+        const phaseStart = i;
+        const thinkTexts = [];
+        const rawTools = [];
+        let hasFirstSteps = false;
+        while (i < blocks.length && (blocks[i].type === 'thinking' || blocks[i].type === 'tool')) {
+          const cur = blocks[i];
+          if (cur.type === 'thinking' && cur.text) {
+            const t = String(cur.text).trim();
+            if (t) thinkTexts.push(t);
+          } else if (cur.type === 'tool') {
+            if (isUpdateStepsTool(cur.tool)) {
+              if (stepsInfo && i === stepsInfo.firstIdx) hasFirstSteps = true;
+            } else {
+              rawTools.push({ tool: cur.tool || {}, bIdx: i });
+            }
+          }
           i++;
         }
-        const stackKey = `${msg.id || 'm'}-st-${groupStart}`;
-        const defaultShowTools = Boolean(state.settings?.showToolSteps);
-        const isExpanded = state.userToggledStacks.has(stackKey)
-          ? Boolean(state.userToggledStacks.get(stackKey))
-          : defaultShowTools;
-        const sig = `${isExpanded ? 1 : 0}|` + group.map(({ tool: t }) => `${t.name || ''}:${t.state || ''}:${t.duration || 0}:${(t.output || '').length}`).join(',');
-        segments.push({
-          key: stackKey,
-          sig,
-          renderHtml: (localOpenKeys) => {
-            const keys = localOpenKeys || openKeys;
-            const hasActive = group.some((g) => g.tool.state === 'ACTIVE');
-            const collapse = !isExpanded;
-            const cardsHtml = group
-              .map(({ tool: t, bIdx }) => {
-                const c = toolCat(t.name);
-                const isAct = t.state === 'ACTIVE';
-                const cardKey = `${msg.id || 'm'}-tool-${bIdx}`;
-                const isOpen = keys && keys.has(cardKey);
-                const diff = buildToolDiff(t);
-                const toolFile = t.parameters && typeof t.parameters === 'object' ? (t.parameters.Path || t.parameters.TargetFile || '') : '';
-                const previewBtn = toolFile
-                  ? `<button class="tool-preview-btn" data-preview-file="${esc(toolFile)}" type="button">预览</button>`
-                  : '';
-                const params = !diff && t.parameters ? `<pre>${esc(JSON.stringify(t.parameters, null, 2).slice(0, 1500))}</pre>` : '';
-                const output = t.output ? `<div style="margin-top:6px;opacity:.85">${esc(String(t.output).slice(0, 2000))}</div>` : '';
-                return `<div class="tool-card${isOpen ? ' open' : ''}" data-card-key="${esc(cardKey)}">
-                  <div class="tool-head">
-                    ${isAct ? '<span class="tool-spin"></span>' : '<span class="tool-done">✓</span>'}
-                    <span class="tool-badge ${c.cls}">${c.lbl}</span>
-                    <span class="tool-name">${esc(t.name || 'tool')}</span>
-                    <span class="tool-sum">${esc(toolSummary(t))}</span>
-                    ${previewBtn}
-                    ${t.duration ? `<span class="tool-dur">${t.duration.toFixed(1)}s</span>` : ''}
-                  </div>
-                  <div class="tool-body">${diff}${params}${output || '（无输出）'}</div>
-                </div>`;
-              })
-              .join('');
-            const lastT = group[group.length - 1]?.tool;
-            const lastSum = lastT ? toolSummary(lastT) : '';
-            const barTitle = hasActive
-              ? `⏳ 正在执行工具 (${group.length}${lastSum ? ` · ${lastSum.slice(0, 22)}` : ''})…`
-              : `🔧 已执行 ${group.length} 个工具步骤`;
-            const bar = `<div class="tool-stack-bar" data-toggle-stack="1" style="cursor:pointer">
-              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(barTitle)}</span>
-              <button class="tool-stack-btn" data-toggle-stack="1" type="button">${collapse ? (hasActive ? '查看步骤' : `展开 ${group.length} 步`) : '收起'}</button>
-            </div>`;
-            return `<div class="tool-stack${collapse ? ' collapsed' : ''}" data-stack-key="${esc(stackKey)}" data-block-key="${esc(stackKey)}" data-block-sig="${esc(sig)}">${bar}${cardsHtml}</div>`;
+        if (thinkTexts.length > 0) {
+          pushThinkSeg(`${msg.id || 'm'}-pthink-${phaseStart}`, thinkTexts.join('\n\n'), thinkTexts[thinkTexts.length - 1], thinkTexts.length);
+        }
+        if (hasFirstSteps) pushStepsSeg();
+        if (rawTools.length > 0) pushToolGroupSeg(`${msg.id || 'm'}-pst-${phaseStart}`, rawTools, true);
+      } else if (b.type === 'tool') {
+        const groupStart = i;
+        const group = [];
+        let hasFirstSteps = false;
+        while (i < blocks.length && blocks[i].type === 'tool') {
+          if (isUpdateStepsTool(blocks[i].tool)) {
+            if (stepsInfo && i === stepsInfo.firstIdx) hasFirstSteps = true;
+          } else {
+            group.push({ tool: blocks[i].tool || {}, bIdx: i });
           }
-        });
+          i++;
+        }
+        if (hasFirstSteps) pushStepsSeg();
+        if (group.length > 0) pushToolGroupSeg(`${msg.id || 'm'}-st-${groupStart}`, group, false);
       } else if (b.type === 'thinking' && b.text) {
-        const cardKey = `${msg.id || 'm'}-think-${i}`;
-        const sig = fastTextSig(b.text);
-        const textVal = b.text;
-        segments.push({
-          key: cardKey,
-          sig,
-          renderHtml: (localOpenKeys) => {
-            const keys = localOpenKeys || openKeys;
-            const isOpen = keys && keys.has(cardKey);
-            const prev = textVal.replace(/\s+/g, ' ').slice(0, 50);
-            return `<div class="think-card${isOpen ? ' open' : ''}" data-card-key="${esc(cardKey)}" data-block-key="${esc(cardKey)}" data-block-sig="${esc(sig)}">
-              <div class="think-head">
-                <span class="think-title">思考过程</span>
-                <span class="think-prev">${esc(prev)}${textVal.length > 50 ? '…' : ''}</span>
-              </div>
-              <div class="think-body">${esc(textVal)}</div>
-            </div>`;
-          }
-        });
+        pushThinkSeg(`${msg.id || 'm'}-think-${i}`, b.text, b.text, 1);
         i++;
       } else if (b.type === 'checkpoint') {
         const cpKey = `${msg.id || 'm'}-cp-${i}`;
@@ -3527,6 +3679,13 @@
         i++;
       } else {
         i++;
+      }
+    }
+    if (stepsInfo && !stepsEmitted) {
+      const beforeLen = segments.length;
+      pushStepsSeg();
+      if (segments.length > beforeLen) {
+        segments.unshift(segments.pop());
       }
     }
     return segments;
@@ -6669,7 +6828,7 @@
             </div>
             <label class="s-row"><span>免确认自动执行工具</span><input type="checkbox" id="s-skip-perm" ${state.settings.skipPermissions ? 'checked' : ''} /></label>
             <label class="s-row"><span>终端沙箱模式 (--sandbox)</span><input type="checkbox" id="s-sandbox" ${state.settings.sandbox ? 'checked' : ''} /></label>
-            <label class="s-row"><span>默认展开工具执行步骤</span><input type="checkbox" id="s-show-tools" ${state.settings.showToolSteps ? 'checked' : ''} /></label>
+            <label class="s-row"><span>默认展开底层工具细节</span><input type="checkbox" id="s-show-tools" ${state.settings.showToolSteps ? 'checked' : ''} /></label>
           </div>
         </div>
         <div>
@@ -9369,6 +9528,21 @@
         }
         return;
       }
+      const stepsBtn = e.target.closest('[data-toggle-steps]');
+      if (stepsBtn) {
+        const card = stepsBtn.closest('.m-task-steps-card');
+        if (card) {
+          const col = card.classList.toggle('collapsed');
+          const key = card.dataset.stepsKey || '';
+          if (key) {
+            if (col) state.userCollapsedSteps.add(key);
+            else state.userCollapsedSteps.delete(key);
+          }
+          const btn = card.querySelector('.m-ts-toggle');
+          if (btn) btn.textContent = col ? '展开' : '收起';
+        }
+        return;
+      }
       const stackBtn = e.target.closest('[data-toggle-stack]');
       if (stackBtn) {
         const st = stackBtn.closest('.tool-stack');
@@ -9377,7 +9551,8 @@
           if (st.dataset.stackKey) state.userToggledStacks.set(st.dataset.stackKey, !col);
           const cnt = st.querySelectorAll(':scope > .tool-card').length;
           const btn = st.querySelector('.tool-stack-btn');
-          if (btn) btn.textContent = col ? `展开 ${cnt} 步` : '收起';
+          const isQuiet = st.classList.contains('is-quiet');
+          if (btn) btn.textContent = col ? (isQuiet ? '查看细节' : `展开 ${cnt} 步`) : '收起';
         }
         return;
       }

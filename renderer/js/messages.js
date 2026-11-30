@@ -32,6 +32,147 @@
 
   const renderedToolMap = new Map();
 
+  AG.isUpdateStepsTool = function isUpdateStepsTool(tool) {
+    return /^(?:[a-z0-9_]+:)?update_steps$/i.test(String(tool?.name || '').trim());
+  };
+
+  AG.extractStepsFromTool = function extractStepsFromTool(tool) {
+    if (!tool || !AG.isUpdateStepsTool(tool)) return null;
+    let params = tool.parameters;
+    if (typeof params === 'string') {
+      try { params = JSON.parse(params); } catch { return null; }
+    }
+    if (!params || typeof params !== 'object') return null;
+    let rawSteps = params.steps;
+    if (typeof rawSteps === 'string') {
+      try { rawSteps = JSON.parse(rawSteps); } catch { return null; }
+    }
+    if (!Array.isArray(rawSteps) || rawSteps.length === 0) return null;
+    const validStatuses = new Set(['done', 'in_progress', 'pending', 'failed', 'skipped']);
+    const normalized = rawSteps
+      .filter((s) => s && typeof s === 'object' && String(s.title || '').trim())
+      .map((s) => {
+        const st = String(s.status || 'pending').toLowerCase().trim();
+        return {
+          title: String(s.title || '').trim(),
+          status: validStatuses.has(st) ? st : 'pending'
+        };
+      });
+    return normalized.length > 0 ? normalized : null;
+  };
+
+  AG.getLatestMessageSteps = function getLatestMessageSteps(msg) {
+    const blocks = AG.ensureMessageBlocks(msg);
+    let latest = null;
+    let firstIdx = -1;
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      if (b.type !== 'tool') continue;
+      const steps = AG.extractStepsFromTool(b.tool);
+      if (steps) {
+        if (firstIdx < 0) firstIdx = i;
+        latest = steps;
+      }
+    }
+    if (!latest && Array.isArray(msg?.tools)) {
+      for (const t of msg.tools) {
+        const steps = AG.extractStepsFromTool(t);
+        if (steps) latest = steps;
+      }
+    }
+    return latest ? { steps: latest, firstIdx } : null;
+  };
+
+  AG.formatActiveStepStatusText = function formatActiveStepStatusText(steps) {
+    if (!Array.isArray(steps) || steps.length === 0) return '';
+    const inProgIndices = [];
+    for (let i = 0; i < steps.length; i++) {
+      if (steps[i].status === 'in_progress') inProgIndices.push(i);
+    }
+    if (inProgIndices.length > 0) {
+      const firstIdx = inProgIndices[0];
+      const extra = inProgIndices.length > 1 ? ` 等 ${inProgIndices.length} 项` : '';
+      return `步骤 ${firstIdx + 1}/${steps.length}：${steps[firstIdx].title}${extra}`;
+    }
+    const doneCnt = steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
+    if (doneCnt >= steps.length) {
+      return `已完成全部 ${steps.length} 个步骤，正在整理回复…`;
+    }
+    return `执行进度 ${doneCnt}/${steps.length}…`;
+  };
+
+  function getStepsFingerprint(steps, streaming) {
+    return `${streaming ? 1 : 0}|` + (steps || []).map((s) => `${s.status}:${s.title}`).join('||');
+  }
+
+  function buildTaskStepsCardHtml(steps, blockKey, isStreaming, isCollapsed) {
+    const total = steps.length;
+    const doneCnt = steps.filter((s) => s.status === 'done').length;
+    const skippedCnt = steps.filter((s) => s.status === 'skipped').length;
+    const failedCnt = steps.filter((s) => s.status === 'failed').length;
+    const inProgCnt = steps.filter((s) => s.status === 'in_progress').length;
+    const completedCnt = doneCnt + skippedCnt;
+    const allDone = completedCnt >= total && failedCnt === 0 && inProgCnt === 0;
+    const pct = total > 0 ? Math.round((completedCnt / total) * 100) : 0;
+
+    const headTitle = allDone
+      ? '执行步骤'
+      : isStreaming && inProgCnt > 0
+      ? '正在执行'
+      : '执行步骤';
+    const progressText = allDone
+      ? `已完成 ${total}/${total}`
+      : failedCnt > 0
+      ? `已完成 ${completedCnt}/${total} · ${failedCnt} 异常`
+      : `已完成 ${completedCnt}/${total}`;
+
+    const rowsHtml = steps
+      .map((s, idx) => {
+        const st = s.status;
+        let iconHtml = '';
+        let badgeHtml = '';
+        if (st === 'done') {
+          iconHtml = '<span class="ts-icon st-done" aria-label="已完成"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span>';
+        } else if (st === 'in_progress') {
+          iconHtml = isStreaming
+            ? '<span class="ts-icon st-running" aria-label="进行中"><span class="ts-spin"></span></span>'
+            : '<span class="ts-icon st-paused" aria-label="进行中"></span>';
+          badgeHtml = `<span class="ts-badge st-running">${isStreaming ? '进行中' : '未完结'}</span>`;
+        } else if (st === 'failed') {
+          iconHtml = '<span class="ts-icon st-failed" aria-label="失败">✕</span>';
+          badgeHtml = '<span class="ts-badge st-failed">失败</span>';
+        } else if (st === 'skipped') {
+          iconHtml = '<span class="ts-icon st-skipped" aria-label="已跳过">—</span>';
+          badgeHtml = '<span class="ts-badge st-skipped">已跳过</span>';
+        } else {
+          iconHtml = '<span class="ts-icon st-pending" aria-label="待执行"></span>';
+        }
+        return `<div class="ts-item st-${AG.escapeHtml(st)}">
+          ${iconHtml}
+          <span class="ts-idx">${idx + 1}.</span>
+          <span class="ts-title">${AG.escapeHtml(s.title)}</span>
+          ${badgeHtml}
+        </div>`;
+      })
+      .join('');
+
+    const fp = getStepsFingerprint(steps, isStreaming);
+    return `<div class="task-steps-card ${allDone ? 'is-complete' : ''} ${isStreaming && inProgCnt > 0 ? 'is-live' : ''} ${isCollapsed ? 'collapsed' : ''}" data-block-key="${AG.escapeHtml(blockKey)}" data-steps-fp="${AG.escapeHtml(fp)}">
+      <div class="ts-header" data-toggle-steps="1" tabindex="0" role="button" aria-expanded="${isCollapsed ? 'false' : 'true'}">
+        <div class="ts-head-left">
+          <span class="ts-head-icon">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+          </span>
+          <span class="ts-head-title">${AG.escapeHtml(headTitle)}</span>
+          <span class="ts-head-pill ${allDone ? 'is-done' : failedCnt > 0 ? 'is-fail' : ''}">${AG.escapeHtml(progressText)}</span>
+        </div>
+        <button type="button" class="ts-toggle-btn" data-toggle-steps="1">${isCollapsed ? '展开' : '收起'}</button>
+      </div>
+      <div class="ts-progress-track"><div class="ts-progress-fill ${allDone ? 'is-done' : ''}" style="width:${pct}%"></div></div>
+      <div class="ts-list">${rowsHtml}</div>
+    </div>`;
+  }
+
   function getToolFingerprint(tool) {
     const pSize = tool.parameters
       ? typeof tool.parameters === 'string'
@@ -118,13 +259,15 @@
     </div>`;
   }
 
-  function buildThinkingBlockHtml(block, blockKey, isOpen) {
-    const preview = String(block.text || '').replace(/\s+/g, ' ').slice(0, 72);
+  function buildThinkingBlockHtml(block, blockKey, isOpen, previewSource = '', thinkCount = 1) {
+    const rawPrev = previewSource || block.text || '';
+    const preview = String(rawPrev).replace(/\s+/g, ' ').slice(0, 72);
+    const titleText = thinkCount > 1 ? `思考过程 (${thinkCount} 段)` : '思考过程';
     return `<div class="thinking-card ${isOpen ? 'open' : ''}" data-thinking-key="${AG.escapeHtml(blockKey)}" data-block-key="${AG.escapeHtml(blockKey)}" data-text-len="${(block.text || '').length}">
       <div class="thinking-header" tabindex="0" role="button" aria-expanded="${isOpen ? 'true' : 'false'}">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 1.98-3A2.5 2.5 0 0 1 9.5 2Z"/><path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-1.98-3A2.5 2.5 0 0 0 14.5 2Z"/></svg>
-        <span class="thinking-title">思考过程</span>
-        <span class="thinking-preview">${AG.escapeHtml(preview)}${(block.text || '').length > 72 ? '…' : ''}</span>
+        <span class="thinking-title">${titleText}</span>
+        <span class="thinking-preview">${AG.escapeHtml(preview)}${rawPrev.length > 72 ? '…' : ''}</span>
         <svg class="tool-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
       </div>
       <div class="thinking-body">${AG.escapeHtml(block.text || '')}</div>
@@ -194,21 +337,103 @@
     </div>`;
   }
 
-  // Group blocks into logical render units with stable keys
+  // Group blocks into logical render units with stable keys.
+  // - Elevates `update_steps` into a single live `task-steps` checklist card at its first occurrence.
+  // - When `showToolSteps` is OFF (default), merges repeated thinking & raw tool calls within each
+  //   non-text execution phase into 1 thinking card + 1 quiet raw-tool summary row so the chat stays clean.
   function groupBlocks(msg) {
     const blocks = AG.ensureMessageBlocks(msg);
+    const showToolSteps = Boolean(AG.state.settings?.showToolSteps);
+    const stepsInfo = AG.getLatestMessageSteps(msg);
     const units = [];
+    let stepsEmitted = false;
+
+    if (!showToolSteps) {
+      let i = 0;
+      while (i < blocks.length) {
+        const b = blocks[i];
+        if (b.type === 'text') {
+          units.push({ kind: 'text', key: `${msg.id}-m${i}`, block: b, idx: i });
+          i++;
+        } else if (b.type === 'checkpoint') {
+          units.push({ kind: 'checkpoint', key: `${msg.id}-cp${i}`, block: b, idx: i });
+          i++;
+        } else if (b.type === 'thinking' || b.type === 'tool') {
+          const phaseStart = i;
+          const thinkTexts = [];
+          const rawTools = [];
+          let containsFirstSteps = false;
+          while (i < blocks.length && (blocks[i].type === 'thinking' || blocks[i].type === 'tool')) {
+            const cur = blocks[i];
+            if (cur.type === 'thinking') {
+              const t = String(cur.text || '').trim();
+              if (t) thinkTexts.push(t);
+            } else if (cur.type === 'tool') {
+              if (AG.isUpdateStepsTool(cur.tool)) {
+                if (stepsInfo && i === stepsInfo.firstIdx) containsFirstSteps = true;
+              } else {
+                rawTools.push({ block: cur, idx: i });
+              }
+            }
+            i++;
+          }
+          if (thinkTexts.length > 0) {
+            units.push({
+              kind: 'thinking',
+              key: `${msg.id}-pt${phaseStart}`,
+              block: { type: 'thinking', text: thinkTexts.join('\n\n') },
+              previewText: thinkTexts[thinkTexts.length - 1],
+              thinkCount: thinkTexts.length
+            });
+          }
+          if (containsFirstSteps && stepsInfo && !stepsEmitted) {
+            stepsEmitted = true;
+            units.push({
+              kind: 'task-steps',
+              key: `${msg.id}-steps`,
+              steps: stepsInfo.steps
+            });
+          }
+          if (rawTools.length > 0) {
+            units.push({
+              kind: 'tool-group',
+              key: `${msg.id}-ptg${phaseStart}`,
+              group: rawTools,
+              quiet: true
+            });
+          }
+        } else {
+          i++;
+        }
+      }
+      if (stepsInfo && !stepsEmitted) {
+        units.unshift({ kind: 'task-steps', key: `${msg.id}-steps`, steps: stepsInfo.steps });
+      }
+      return units;
+    }
+
     let i = 0;
     while (i < blocks.length) {
       const b = blocks[i];
       if (b.type === 'tool') {
         const startIdx = i;
         const group = [];
+        let containsFirstSteps = false;
         while (i < blocks.length && blocks[i].type === 'tool') {
-          group.push({ block: blocks[i], idx: i });
+          if (AG.isUpdateStepsTool(blocks[i].tool)) {
+            if (stepsInfo && i === stepsInfo.firstIdx) containsFirstSteps = true;
+          } else {
+            group.push({ block: blocks[i], idx: i });
+          }
           i++;
         }
-        units.push({ kind: 'tool-group', key: `${msg.id}-tg${startIdx}`, group });
+        if (containsFirstSteps && stepsInfo && !stepsEmitted) {
+          stepsEmitted = true;
+          units.push({ kind: 'task-steps', key: `${msg.id}-steps`, steps: stepsInfo.steps });
+        }
+        if (group.length > 0) {
+          units.push({ kind: 'tool-group', key: `${msg.id}-tg${startIdx}`, group, quiet: false });
+        }
       } else if (b.type === 'thinking') {
         units.push({ kind: 'thinking', key: `${msg.id}-t${i}`, block: b, idx: i });
         i++;
@@ -221,6 +446,9 @@
       } else {
         i++;
       }
+    }
+    if (stepsInfo && !stepsEmitted) {
+      units.unshift({ kind: 'task-steps', key: `${msg.id}-steps`, steps: stepsInfo.steps });
     }
     return units;
   }
@@ -295,7 +523,18 @@
           continue; // Unchanged thinking block!
         }
         const wasOpen = existing ? existing.classList.contains('open') : false;
-        const nextEl = createElementFromHtml(buildThinkingBlockHtml(unit.block, unit.key, wasOpen));
+        const nextEl = createElementFromHtml(
+          buildThinkingBlockHtml(unit.block, unit.key, wasOpen, unit.previewText || '', unit.thinkCount || 1)
+        );
+        if (existing) existing.replaceWith(nextEl);
+        else blocksEl.appendChild(nextEl);
+      } else if (unit.kind === 'task-steps') {
+        const fp = getStepsFingerprint(unit.steps, Boolean(msg.streaming));
+        if (existing && existing.dataset.stepsFp === fp) {
+          continue;
+        }
+        const wasCollapsed = existing ? existing.classList.contains('collapsed') : false;
+        const nextEl = createElementFromHtml(buildTaskStepsCardHtml(unit.steps, unit.key, Boolean(msg.streaming), wasCollapsed));
         if (existing) existing.replaceWith(nextEl);
         else blocksEl.appendChild(nextEl);
       } else if (unit.kind === 'checkpoint') {
@@ -312,7 +551,7 @@
         if (!existing) {
           isNewStack = true;
           existing = document.createElement('div');
-          existing.className = 'tools-stack';
+          existing.className = `tools-stack${unit.quiet ? ' is-quiet' : ''}`;
           existing.dataset.blockKey = unit.key;
           if (!defaultShowTools) {
             existing.classList.add('stack-collapsed');
@@ -320,22 +559,26 @@
           blocksEl.appendChild(existing);
         }
 
+        existing.classList.toggle('is-quiet', Boolean(unit.quiet));
         if (!isNewStack && !existing.dataset.userToggled) {
           existing.classList.toggle('stack-collapsed', !defaultShowTools);
         }
 
-        // Always render a compact single-line summary bar so tool steps stay cleanly hidden until expanded
+        // Always render a compact single-line summary bar so raw tool steps stay unobtrusive until expanded
         let barEl = existing.querySelector(':scope > .tool-group-bar');
         const breakdown = summarizeToolGroupBreakdown(unit.group);
         const isCollapsed = existing.classList.contains('stack-collapsed');
         const lastTool = unit.group[unit.group.length - 1]?.block?.tool;
         const lastSum = lastTool ? AG.summarizeToolParams(lastTool) : '';
         const lastSnippet = lastSum ? ` · ${lastSum.slice(0, 38)}` : '';
-        const barLabel =
-          activeCount > 0
-            ? `⏳ 正在执行工具 (${unit.group.length} 项${lastSnippet})…`
-            : `🔧 已执行 ${unit.group.length} 个工具步骤（${breakdown}）`;
-        const stackBtnHtml = `<button class="tool-group-toggle stack-btn" data-toggle-stack="1">${isCollapsed ? (activeCount > 0 ? '查看步骤' : `展开 ${unit.group.length} 步`) : '收起步骤'}</button>`;
+        const barLabel = unit.quiet
+          ? activeCount > 0
+            ? `底层操作执行中 (${unit.group.length} 项${lastSnippet})…`
+            : `底层操作 · ${unit.group.length} 项（${breakdown}）`
+          : activeCount > 0
+          ? `⏳ 正在执行工具 (${unit.group.length} 项${lastSnippet})…`
+          : `🔧 已执行 ${unit.group.length} 个工具步骤（${breakdown}）`;
+        const stackBtnHtml = `<button class="tool-group-toggle stack-btn" data-toggle-stack="1">${isCollapsed ? (unit.quiet ? '查看细节' : activeCount > 0 ? '查看步骤' : `展开 ${unit.group.length} 步`) : '收起'}</button>`;
         const detailBtnsHtml = unit.group.length >= 2
           ? `<button class="tool-group-toggle detail-btn" data-toggle-group="expand">全部展开</button>
               <button class="tool-group-toggle detail-btn" data-toggle-group="collapse">全部折叠</button>`
@@ -366,6 +609,14 @@
           if (cardEl) cardEl.replaceWith(nextCard);
           else existing.appendChild(nextCard);
         }
+      }
+    }
+
+    // Ensure DOM child order matches units order without recreating unchanged nodes
+    for (let uIdx = 0; uIdx < units.length; uIdx++) {
+      const targetEl = blocksEl.querySelector(`:scope > [data-block-key="${CSS.escape(units[uIdx].key)}"]`);
+      if (targetEl && blocksEl.children[uIdx] !== targetEl) {
+        blocksEl.insertBefore(targetEl, blocksEl.children[uIdx] || null);
       }
     }
   }

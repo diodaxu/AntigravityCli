@@ -1856,7 +1856,26 @@ class MobileBridgeServer {
             if (su.tool_info?.output) tool.output = su.tool_info.output;
             if (su.duration_seconds) tool.duration = su.duration_seconds;
           }
-          msg.statusText = su.state === 'ACTIVE' ? `正在执行 ${tool.name}...` : '分析工具结果...';
+          let nextStatus = su.state === 'ACTIVE' ? `正在执行 ${tool.name}...` : '整理结果中…';
+          for (let bi = blocks.length - 1; bi >= 0; bi--) {
+            const bt = blocks[bi]?.type === 'tool' ? blocks[bi].tool : null;
+            if (!bt || !/^(?:[a-z0-9_]+:)?update_steps$/i.test(String(bt.name || '').trim())) continue;
+            let p = bt.parameters;
+            if (typeof p === 'string') { try { p = JSON.parse(p); } catch { p = null; } }
+            let rawS = p && typeof p === 'object' ? p.steps : null;
+            if (typeof rawS === 'string') { try { rawS = JSON.parse(rawS); } catch { rawS = null; } }
+            if (Array.isArray(rawS) && rawS.length > 0) {
+              const inProg = rawS.findIndex((s) => String(s?.status || '').toLowerCase() === 'in_progress');
+              if (inProg >= 0 && rawS[inProg]?.title) {
+                nextStatus = `步骤 ${inProg + 1}/${rawS.length}：${String(rawS[inProg].title).trim()}`;
+              } else {
+                const doneCnt = rawS.filter((s) => ['done', 'skipped'].includes(String(s?.status || '').toLowerCase())).length;
+                nextStatus = doneCnt >= rawS.length ? `已完成全部 ${rawS.length} 个步骤，正在整理回复…` : `执行进度 ${doneCnt}/${rawS.length}…`;
+              }
+              break;
+            }
+          }
+          msg.statusText = nextStatus;
         }
       } else if (event.event === 'result' && event.result) {
         const r = event.result;
