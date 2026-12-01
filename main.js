@@ -17,6 +17,8 @@ const {
   getGitStatus,
   getGitDiff,
   getGitDiffSummaryForFiles,
+  generateGitCommitMessage,
+  cancelGitCommitMessage,
   gitPull,
   gitCommitAll,
   gitDiscardFile,
@@ -976,111 +978,20 @@ ipcMain.handle('git:commit', async (_e, { cwd, message, files }) => {
   return await gitCommitAll(cwd || storage.getSettings().cwd, message, files);
 });
 
-ipcMain.handle('git:generate-commit-msg', async (_e, { cwd, files, model } = {}) => {
-  const settings = storage.getSettings();
-  const targetCwd = cwd || settings.cwd;
-  const diffInfo = await getGitDiffSummaryForFiles(targetCwd, files);
-  if (!diffInfo.ok) return diffInfo;
-
-  const prompt = [
-    '请仅根据以下本次勾选文件的 Git 变更摘要，生成一条简洁规范的中文或 Conventional Commits 风格提交说明（如 feat: ... / fix: ...）。',
-    '严格要求：',
-    '1. 禁止调用任何工具、禁止执行任何命令；',
-    '2. 只输出最终那一行提交说明，不要代码块、不要引号、不要前后解释。',
-    '',
-    diffInfo.summary
-  ].join('\n');
-
-  const runId = `gitmsg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  let finalText = '';
-  let streamedText = '';
-  let tempCliId = '';
-  let errText = '';
-  let hasResultError = false;
-
-  return await new Promise((resolve) => {
-    let settled = false;
-    const finish = (res) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (tempCliId) {
-        try {
-          storage.deleteConversation(tempCliId);
-        } catch {}
-      }
-      resolve(res);
-    };
-    const timer = setTimeout(() => {
-      try {
-        runner.stopRun(runId);
-      } catch {}
-      finish({ ok: false, error: 'AI 生成提交说明超时，请稍后重试或手动填写' });
-    }, 45000);
-
-    runner.runTurn(
-      {
-        runId,
-        prompt,
-        conversationId: null,
-        model: model || settings.model || '',
-        cwd: diffInfo.repoRoot || targetCwd,
-        mode: 'plan',
-        effort: '',
-        skipPermissions: false,
-        sandbox: false,
-        addDirs: [],
-        customAgyPath: settings.customAgyPath
-      },
-      {
-        onEvent: (evt) => {
-          if (evt?.conversation_id) tempCliId = evt.conversation_id;
-          if (evt?.event === 'step_update' && evt.step_update) {
-            const su = evt.step_update;
-            if (su.step_type === 'agent_response' && typeof su.text_delta === 'string') {
-              streamedText += su.text_delta;
-            } else if (su.step_type === 'text' && typeof su.text === 'string') {
-              streamedText = su.text;
-            }
-          } else if (evt?.event === 'result' && evt.result) {
-            if (evt.result.conversation_id) tempCliId = evt.result.conversation_id;
-            if (evt.result.status === 'ERROR') {
-              hasResultError = true;
-              if (evt.result.error) errText = String(evt.result.error);
-            } else if (typeof evt.result.response === 'string' && evt.result.response.trim()) {
-              finalText = evt.result.response;
-            }
-          }
-        },
-        onRawOutput: () => {},
-        onStderr: (t) => {
-          if (!errText && t) errText = String(t).trim().slice(0, 200);
-        },
-        onDone: (r) => {
-          if (r?.cancelled) {
-            finish({ ok: false, error: 'AI 生成提交说明已取消' });
-            return;
-          }
-          if (hasResultError || r?.ok === false) {
-            finish({ ok: false, error: errText || r?.error || r?.stderr || 'AI 生成提交说明失败' });
-            return;
-          }
-          const raw = (finalText || streamedText || '').trim();
-          const cleaned = raw
-            .replace(/^```[^\n]*\n?/, '')
-            .replace(/\n?```$/, '')
-            .split(/\r?\n/)
-            .map((l) => l.trim().replace(/^[-*•]\s+/, '').replace(/^["'`]+|["'`]+$/g, '').trim())
-            .find((l) => l.length > 0) || '';
-          if (!cleaned) {
-            finish({ ok: false, error: errText || r?.stderr || 'AI 未返回有效的提交说明' });
-            return;
-          }
-          finish({ ok: true, message: cleaned.slice(0, 120) });
-        }
-      }
-    );
+ipcMain.handle('git:generate-commit-msg', async (_e, { cwd, files, model, runId } = {}) => {
+  return await generateGitCommitMessage({
+    runner,
+    storage,
+    accountManager,
+    cwd,
+    files,
+    model,
+    runId
   });
+});
+
+ipcMain.handle('git:cancel-commit-msg', (_e, runId) => {
+  return { ok: cancelGitCommitMessage(runner, runId) };
 });
 
 ipcMain.handle('git:discard', async (_e, { cwd, file }) => {

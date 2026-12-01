@@ -1794,6 +1794,13 @@
       }
       const gitAiCommitBtn = e.target.closest('[data-git-ai-commit]');
       if (gitAiCommitBtn) {
+        if (AG.state.aiCommitRunId) {
+          const runToCancel = AG.state.aiCommitRunId;
+          gitAiCommitBtn.disabled = true;
+          gitAiCommitBtn.textContent = '取消中…';
+          AG.api.cancelGitCommitMessage?.(runToCancel);
+          return;
+        }
         if (gitAiCommitBtn.disabled) return;
         const { gitFiles, selectedFiles } = collectCheckedGitCommitFiles();
         if (gitFiles.length > 0 && selectedFiles.length === 0) {
@@ -1803,21 +1810,25 @@
         const cwd = AG.state.activeConv?.cwd || AG.state.settings.cwd;
         const inp = document.getElementById('insp-git-commit-msg');
         const regularCommitBtn = AG.els.inspectorBody?.querySelector('[data-git-commit]');
-        gitAiCommitBtn.disabled = true;
+        const runId = `gitmsg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        AG.state.aiCommitRunId = runId;
         if (regularCommitBtn) regularCommitBtn.disabled = true;
-        gitAiCommitBtn.textContent = '生成说明…';
+        gitAiCommitBtn.textContent = '取消生成';
+        gitAiCommitBtn.title = '正在由 AI 生成提交说明，点击可立即取消';
         const model = AG.state.activeConv?.model || AG.state.settings.model || '';
         const filesArg = gitFiles.length > 0 ? selectedFiles : undefined;
         (async () => {
           try {
-            const genRes = await AG.api.generateGitCommitMessage(cwd, selectedFiles, model);
+            const genRes = await AG.api.generateGitCommitMessage(cwd, selectedFiles, model, runId);
+            if (AG.state.aiCommitRunId === runId) AG.state.aiCommitRunId = '';
             if (!genRes?.ok || !genRes.message) {
-              AG.showToast(genRes?.error || 'AI 生成提交说明失败', 'error');
+              AG.showToast(genRes?.error || 'AI 生成提交说明失败', genRes?.cancelled ? 'info' : 'error');
               return;
             }
             const generatedMsg = String(genRes.message).trim();
             AG.state.gitCommitDraft = generatedMsg;
             if (inp) inp.value = generatedMsg;
+            gitAiCommitBtn.disabled = true;
             gitAiCommitBtn.textContent = '提交中…';
             const commitRes = await AG.api.gitCommit(cwd, generatedMsg, filesArg);
             if (commitRes?.ok) {
@@ -1830,6 +1841,7 @@
           } catch (err) {
             AG.showToast(err?.message || 'AI 提交失败', 'error');
           } finally {
+            if (AG.state.aiCommitRunId === runId) AG.state.aiCommitRunId = '';
             AG.refreshInspector(true);
           }
         })();

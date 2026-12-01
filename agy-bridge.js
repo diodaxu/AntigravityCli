@@ -575,21 +575,35 @@ async function gitCommitAll(cwd, message, files = null) {
   };
 }
 
-async function getGitDiffSummaryForFiles(cwd, files) {
+async function getGitDiffSummaryForFiles(cwd, files = null) {
   if (!cwd || !fs.existsSync(cwd)) return { ok: false, error: '工作区目录不存在' };
   const topRes = await execText('git', ['rev-parse', '--show-toplevel'], { cwd, timeout: 4000 });
   if (!topRes.ok || !topRes.stdout.trim()) return { ok: false, error: '当前目录不是 Git 仓库' };
   const repoRoot = path.resolve(topRes.stdout.trim());
-  if (!Array.isArray(files) || files.length === 0) {
-    return { ok: false, error: '请至少选择一个要提交的文件' };
+
+  const hasExplicitFiles = Array.isArray(files);
+  let safeFiles = null;
+  if (hasExplicitFiles) {
+    if (files.length === 0) {
+      return { ok: false, error: '请至少选择一个要提交的文件' };
+    }
+    safeFiles = normalizeRepoRelFiles(repoRoot, files);
+    if (safeFiles.length === 0) return { ok: false, error: '没有有效的文件路径' };
   }
-  const safeFiles = normalizeRepoRelFiles(repoRoot, files);
-  if (safeFiles.length === 0) return { ok: false, error: '没有有效的文件路径' };
+
+  const statusArgs = ['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-uall'];
+  const cachedArgs = ['-c', 'core.quotePath=false', 'diff', '--cached', '--no-color', '-U2'];
+  const workArgs = ['-c', 'core.quotePath=false', 'diff', '--no-color', '-U2'];
+  if (safeFiles) {
+    statusArgs.push('--', ...safeFiles);
+    cachedArgs.push('--', ...safeFiles);
+    workArgs.push('--', ...safeFiles);
+  }
 
   const [statusRes, cachedDiffRes, workDiffRes] = await Promise.all([
-    execText('git', ['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-uall', '--', ...safeFiles], { cwd: repoRoot, timeout: 5000 }),
-    execText('git', ['-c', 'core.quotePath=false', 'diff', '--cached', '--no-color', '-U2', '--', ...safeFiles], { cwd: repoRoot, timeout: 6000 }),
-    execText('git', ['-c', 'core.quotePath=false', 'diff', '--no-color', '-U2', '--', ...safeFiles], { cwd: repoRoot, timeout: 6000 })
+    execText('git', statusArgs, { cwd: repoRoot, timeout: 5000 }),
+    execText('git', cachedArgs, { cwd: repoRoot, timeout: 6000 }),
+    execText('git', workArgs, { cwd: repoRoot, timeout: 6000 })
   ]);
 
   const statusText = (statusRes.stdout || '').trim();
@@ -610,10 +624,10 @@ async function getGitDiffSummaryForFiles(cwd, files) {
   }
 
   if (!statusText && !cachedDiff && !workDiff) {
-    return { ok: false, error: '所选文件没有可提交的变更' };
+    return { ok: false, error: safeFiles ? '所选文件没有可提交的变更' : '当前工作区没有可提交的变更' };
   }
 
-  const sections = [`文件状态:\n${statusText || safeFiles.join('\n')}`];
+  const sections = [`文件状态:\n${statusText || (safeFiles ? safeFiles.join('\n') : '')}`];
   if (cachedDiff) sections.push(`已暂存 Diff:\n${cachedDiff.slice(0, 3800)}`);
   if (workDiff) sections.push(`工作区 Diff:\n${workDiff.slice(0, 3800)}`);
   if (untrackedPreviews.length > 0) sections.push(`新增未跟踪文件预览:\n${untrackedPreviews.join('\n\n').slice(0, 2400)}`);
@@ -623,6 +637,135 @@ async function getGitDiffSummaryForFiles(cwd, files) {
     files: safeFiles,
     summary: sections.join('\n\n').slice(0, 9000)
   };
+}
+
+const cancelledCommitMsgRuns = new Set();
+
+function cancelGitCommitMessage(runner, runId) {
+  const id = String(runId || '').trim();
+  if (!id) return false;
+  cancelledCommitMsgRuns.add(id);
+  setTimeout(() => cancelledCommitMsgRuns.delete(id), 60000).unref?.();
+  return Boolean(runner && typeof runner.stopRun === 'function' && runner.stopRun(id));
+}
+
+async function generateGitCommitMessage({ runner, storage, accountManager, cwd, files = null, model = '', runId = '' } = {}) {
+  const effectiveRunId = String(runId || '').trim() || `gitmsg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  if (cancelledCommitMsgRuns.delete(effectiveRunId)) {
+    return { ok: false, cancelled: true, error: '已取消 AI 生成提交说明' };
+  }
+  if (accountManager && typeof accountManager.isSwappingCredentials === 'function' && accountManager.isSwappingCredentials()) {
+    return { ok: false, busy: true, error: '当前正在切换账号或刷新额度，请稍候几秒后再试' };
+  }
+  const settings = storage && typeof storage.getSettings === 'function' ? storage.getSettings() : {};
+  const targetCwd = cwd || settings.cwd;
+  const diffInfo = await getGitDiffSummaryForFiles(targetCwd, files);
+  if (cancelledCommitMsgRuns.delete(effectiveRunId)) {
+    return { ok: false, cancelled: true, error: '已取消 AI 生成提交说明' };
+  }
+  if (!diffInfo.ok) return diffInfo;
+
+  const scopeHint = Array.isArray(files)
+    ? '请仅根据以下本次勾选文件的 Git 变更摘要'
+    : '请仅根据以下当前工作区的 Git 变更摘要';
+  const prompt = [
+    `${scopeHint}，生成一条简洁规范的中文或 Conventional Commits 风格提交说明（如 feat: ... / fix: ...）。`,
+    '严格要求：',
+    '1. 禁止调用任何工具、禁止执行任何命令；',
+    '2. 只输出最终那一行提交说明，不要代码块、不要引号、不要前后解释。',
+    '',
+    diffInfo.summary
+  ].join('\n');
+
+  let finalText = '';
+  let streamedText = '';
+  let tempCliId = '';
+  let errText = '';
+  let hasResultError = false;
+
+  return await new Promise((resolve) => {
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (tempCliId && storage && typeof storage.deleteConversation === 'function') {
+        try {
+          storage.deleteConversation(tempCliId);
+        } catch {}
+      }
+      resolve(res);
+    };
+    const timer = setTimeout(() => {
+      try {
+        runner?.stopRun?.(effectiveRunId);
+      } catch {}
+      finish({ ok: false, error: 'AI 生成提交说明超时，请稍后重试或手动填写' });
+    }, 45000);
+
+    runner.runTurn(
+      {
+        runId: effectiveRunId,
+        prompt,
+        conversationId: null,
+        model: model || settings.model || '',
+        cwd: diffInfo.repoRoot || targetCwd,
+        mode: 'plan',
+        effort: '',
+        skipPermissions: false,
+        sandbox: false,
+        addDirs: [],
+        customAgyPath: settings.customAgyPath
+      },
+      {
+        onEvent: (evt) => {
+          if (evt?.conversation_id) tempCliId = evt.conversation_id;
+          if (evt?.event === 'step_update' && evt.step_update) {
+            const su = evt.step_update;
+            if (su.step_type === 'agent_response' && typeof su.text_delta === 'string') {
+              streamedText += su.text_delta;
+            } else if (su.step_type === 'text' && typeof su.text === 'string') {
+              streamedText = su.text;
+            }
+          } else if (evt?.event === 'result' && evt.result) {
+            if (evt.result.conversation_id) tempCliId = evt.result.conversation_id;
+            if (evt.result.status === 'ERROR') {
+              hasResultError = true;
+              if (evt.result.error) errText = String(evt.result.error);
+            } else if (typeof evt.result.response === 'string' && evt.result.response.trim()) {
+              finalText = evt.result.response;
+            }
+          }
+        },
+        onRawOutput: () => {},
+        onStderr: (t) => {
+          if (!errText && t) errText = String(t).trim().slice(0, 200);
+        },
+        onDone: (r) => {
+          if (r?.cancelled) {
+            finish({ ok: false, cancelled: true, error: '已取消 AI 生成提交说明' });
+            return;
+          }
+          if (hasResultError || r?.ok === false) {
+            finish({ ok: false, error: errText || r?.error || r?.stderr || 'AI 生成提交说明失败' });
+            return;
+          }
+          const raw = (finalText || streamedText || '').trim();
+          const cleaned = raw
+            .replace(/^```[^\n]*\n?/, '')
+            .replace(/\n?```$/, '')
+            .split(/\r?\n/)
+            .map((l) => l.trim().replace(/^[-*•]\s+/, '').replace(/^["'`]+|["'`]+$/g, '').trim())
+            .find((l) => l.length > 0) || '';
+          if (!cleaned) {
+            finish({ ok: false, error: errText || r?.stderr || 'AI 未返回有效的提交说明' });
+            return;
+          }
+          finish({ ok: true, message: cleaned.slice(0, 120) });
+        }
+      }
+    );
+  });
 }
 
 async function gitDiscardFile(cwd, relPath) {
@@ -2941,6 +3084,8 @@ module.exports = {
   getGitStatus,
   getGitDiff,
   getGitDiffSummaryForFiles,
+  generateGitCommitMessage,
+  cancelGitCommitMessage,
   gitPull,
   gitCommitAll,
   gitDiscardFile,

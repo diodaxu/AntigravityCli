@@ -29,7 +29,7 @@
     return Array.from(map.values()).reverse();
   }
 
-  // Extract the latest update_steps task checklist from the conversation
+  // Extract the latest completed update_steps task checklist (and owning message) from the conversation
   function extractLatestTaskSteps(conv) {
     if (!conv || !Array.isArray(conv.messages)) return null;
     let latest = null;
@@ -38,9 +38,13 @@
       const blocks = AG.ensureMessageBlocks(m);
       for (const b of blocks) {
         if (b.type === 'tool' && b.tool && /update_steps/i.test(b.tool.name || '')) {
+          const st = String(b.tool.state || b.tool.status || '').trim().toUpperCase();
+          if (b.tool.isError || b.tool.error || /^(CANCELLED|CANCELED|ERROR|FAILED|REJECTED|DENIED)$/.test(st)) {
+            continue;
+          }
           const steps = b.tool.parameters?.steps;
           if (Array.isArray(steps) && steps.length > 0) {
-            latest = steps;
+            latest = { steps, msg: m };
           }
         }
       }
@@ -570,27 +574,52 @@
   }
 
   function renderArtifactsTab(conv, artifacts) {
-    const steps = extractLatestTaskSteps(conv);
-    const stepsHtml = steps
-      ? `<div class="insp-section">
-           <div class="insp-section-head"><span>任务步骤清单 (${steps.filter((s) => s.status === 'done').length}/${steps.length})</span></div>
+    const stepInfo = extractLatestTaskSteps(conv);
+    const steps = stepInfo?.steps || null;
+    let stepsHtml = '';
+    if (steps) {
+      const ownerMsg = stepInfo.msg;
+      const doneCnt = steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
+      const failedCnt = steps.filter((s) => s.status === 'failed').length;
+      const inProgCnt = steps.filter((s) => s.status === 'in_progress').length;
+      const allDone = doneCnt >= steps.length && failedCnt === 0 && inProgCnt === 0;
+      const isLive = Boolean(ownerMsg?.streaming);
+      const replyText = ownerMsg && !isLive && !ownerMsg.error
+        ? String((typeof AG.getAssistantPlainMarkdown === 'function' ? AG.getAssistantPlainMarkdown(ownerMsg) : ownerMsg.text) || '').trim()
+        : '';
+      const isReplied = Boolean(replyText && !/已手动停止生成/.test(replyText));
+      const isSettled = Boolean(!isLive && isReplied && !allDone && failedCnt === 0);
+      const headLabel = isSettled
+        ? `任务步骤清单 (本轮已回复 · 停在 ${doneCnt}/${steps.length})`
+        : `任务步骤清单 (${doneCnt}/${steps.length})`;
+
+      stepsHtml = `<div class="insp-section">
+           <div class="insp-section-head"><span>${AG.escapeHtml(headLabel)}</span></div>
            <div class="steps-checklist">
              ${steps
                .map((s) => {
+                 const st = s.status || 'pending';
+                 const settledActive = st === 'in_progress' && isSettled;
+                 const rowCls = settledActive ? 'st-settled' : `st-${AG.escapeHtml(st)}`;
                  const icon =
-                   s.status === 'done'
+                   st === 'done'
                      ? '<span class="step-ic done">✓</span>'
-                     : s.status === 'in_progress'
+                     : settledActive
+                     ? '<span class="step-ic settled">○</span>'
+                     : st === 'in_progress'
                      ? '<span class="step-ic active">●</span>'
-                     : s.status === 'failed'
+                     : st === 'failed'
                      ? '<span class="step-ic failed">✕</span>'
                      : '<span class="step-ic pending">○</span>';
-                 return `<div class="step-row st-${AG.escapeHtml(s.status || 'pending')}">${icon}<span>${AG.escapeHtml(s.title)}</span></div>`;
+                 const note = settledActive
+                   ? '<span class="step-sync-note" title="本轮已正常输出回复，模型未补调收尾步骤更新">未同步</span>'
+                   : '';
+                 return `<div class="step-row ${rowCls}">${icon}<span>${AG.escapeHtml(s.title)}</span>${note}</div>`;
                })
                .join('')}
            </div>
-         </div>`
-      : '';
+         </div>`;
+    }
 
     const artHtml =
       artifacts.length > 0

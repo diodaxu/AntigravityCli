@@ -782,6 +782,125 @@ html, body {
 .m-ts-badge.st-settled { background: rgba(148, 163, 184, 0.14); color: var(--text-muted); }
 .m-ts-icon.st-settled { border: 1.5px solid var(--text-muted); background: transparent; opacity: 0.72; }
 
+.m-handoff-banner {
+  width: 100%;
+  margin: 12px 0 4px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(99, 102, 241, 0.34);
+  background: var(--accent-soft);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.m-handoff-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.m-handoff-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.m-handoff-meta {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+.m-handoff-preview {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2);
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.m-handoff-actions {
+  display: flex;
+  gap: 8px;
+}
+.m-handoff-btn {
+  flex: 1;
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-size: 12px;
+  font-weight: 500;
+}
+.m-handoff-btn.is-danger {
+  color: var(--danger);
+  border-color: rgba(239, 68, 68, 0.32);
+}
+.m-handoff-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(0, 0, 0, 0.62);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.m-handoff-modal-card {
+  width: min(520px, 100%);
+  max-height: 86vh;
+  background: var(--bg-elevated, var(--bg-surface));
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.m-handoff-modal-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-1);
+}
+.m-handoff-modal-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.m-handoff-textarea {
+  width: 100%;
+  min-height: 220px;
+  max-height: 48vh;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+  outline: none;
+}
+.m-handoff-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.m-handoff-modal-btns {
+  display: flex;
+  gap: 8px;
+}
+
 .tool-stack { display: flex; flex-direction: column; gap: 6px; }
 .tool-stack.is-quiet.collapsed .tool-stack-bar {
   padding: 5px 9px;

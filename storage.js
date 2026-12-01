@@ -212,6 +212,23 @@ function sanitizeStoredMessage(msg) {
   return clean;
 }
 
+function stripHydratedDuplicateTools(msg) {
+  if (
+    msg &&
+    msg.role === 'assistant' &&
+    Array.isArray(msg.blocks) &&
+    msg.blocks.length > 0 &&
+    (Object.prototype.hasOwnProperty.call(msg, 'tools') ||
+      Object.prototype.hasOwnProperty.call(msg, '_stepUsage') ||
+      Object.prototype.hasOwnProperty.call(msg, '_stderr') ||
+      Object.prototype.hasOwnProperty.call(msg, '_lastHeaderSig'))
+  ) {
+    const { tools, _stepUsage, _stderr, _lastHeaderSig, ...rest } = msg;
+    return rest;
+  }
+  return msg;
+}
+
 function hydrateStoredMessage(msg) {
   if (!msg || typeof msg !== 'object') return msg;
   if (msg.role === 'assistant' && Array.isArray(msg.blocks) && msg.blocks.length > 0) {
@@ -629,7 +646,7 @@ class StorageManager {
     const sanitizedMessages = Array.isArray(conv.messages)
       ? skipPrefix > 0 && skipPrefix <= conv.messages.length
         ? [
-            ...conv.messages.slice(0, skipPrefix),
+            ...conv.messages.slice(0, skipPrefix).map(stripHydratedDuplicateTools),
             ...conv.messages.slice(skipPrefix).map(sanitizeStoredMessage)
           ]
         : conv.messages.map(sanitizeStoredMessage)

@@ -4077,6 +4077,166 @@
     return true;
   }
 
+  let mobileHandoffModalCtx = { mode: 'create', convId: '' };
+
+  function closeMobileHandoffModal() {
+    const el = $('m-handoff-modal');
+    if (el) el.style.display = 'none';
+  }
+
+  function ensureMobileHandoffModal() {
+    let el = $('m-handoff-modal');
+    if (el) return el;
+    el = document.createElement('div');
+    el.id = 'm-handoff-modal';
+    el.className = 'm-handoff-modal-backdrop';
+    el.style.display = 'none';
+    el.innerHTML = `<div class="m-handoff-modal-card" role="dialog" aria-modal="true">
+      <div>
+        <div class="m-handoff-modal-title" id="m-handoff-title">带摘要开新对话（交接续聊）</div>
+        <div class="m-handoff-modal-sub" id="m-handoff-sub">首条消息将自动附带以下摘要，可自由删改</div>
+      </div>
+      <textarea class="m-handoff-textarea" id="m-handoff-input" spellcheck="false" placeholder="正在提炼摘要…"></textarea>
+      <div class="m-handoff-modal-foot">
+        <span class="m-handoff-meta" id="m-handoff-stats">0 字</span>
+        <div class="m-handoff-modal-btns">
+          <button class="c-btn-sec" id="btn-m-handoff-cancel" type="button" style="height:34px;padding:0 12px;font-size:12.5px">取消</button>
+          <button class="c-btn-primary" id="btn-m-handoff-ok" type="button" style="width:auto;height:34px;padding:0 14px;font-size:12.5px">开启交接新对话</button>
+        </div>
+      </div>
+    </div>`;
+    document.body.appendChild(el);
+    const inp = $('m-handoff-input');
+    const syncStats = () => {
+      const len = (inp.value || '').length;
+      const stats = $('m-handoff-stats');
+      if (stats) stats.textContent = `${len.toLocaleString()} 字 · ≈ ${Math.ceil(len * 0.5).toLocaleString()} tokens`;
+    };
+    inp.addEventListener('input', syncStats);
+    el._syncStats = syncStats;
+    el.addEventListener('click', (e) => {
+      if (e.target === el) closeMobileHandoffModal();
+    });
+    $('btn-m-handoff-cancel').onclick = closeMobileHandoffModal;
+    $('btn-m-handoff-ok').onclick = async () => {
+      const text = (inp.value || '').trim();
+      const okBtn = $('btn-m-handoff-ok');
+      const { mode, convId } = mobileHandoffModalCtx;
+      if (mode === 'edit-seed') {
+        okBtn.disabled = true;
+        try {
+          const r = await apiFetch(`/api/conversations/${encodeURIComponent(convId)}/handoff-seed`, {
+            method: 'POST',
+            body: { summary: text }
+          });
+          if (state.activeConv?.id === convId) {
+            if (text) {
+              state.activeConv.forkContextSeed = text;
+            } else {
+              delete state.activeConv.forkContextSeed;
+              delete state.activeConv.handoffFrom;
+              if (state.activeConv.title && /\s*·\s*续$/.test(state.activeConv.title)) state.activeConv.title = '新对话';
+            }
+          }
+          closeMobileHandoffModal();
+          renderFeed(false);
+          await refreshConversationsList().catch(() => {});
+          showToast(r?.deleted ? '已移除继承摘要' : '已保存交接摘要');
+        } catch (err) {
+          showToast(`保存失败：${err.message}`, true);
+        } finally {
+          okBtn.disabled = false;
+        }
+        return;
+      }
+      if (!text) {
+        showToast('摘要内容不能为空', true);
+        inp.focus();
+        return;
+      }
+      okBtn.disabled = true;
+      okBtn.textContent = '创建中…';
+      try {
+        const r = await apiFetch(`/api/conversations/${encodeURIComponent(convId)}/handoff`, {
+          method: 'POST',
+          body: { summary: text }
+        });
+        if (!r?.ok || !r.conversation) {
+          showToast(r?.error || '创建交接对话失败', true);
+          return;
+        }
+        closeMobileHandoffModal();
+        await refreshConversationsList().catch(() => {});
+        await openConversation(r.conversation.id);
+        showToast('已携带交接摘要开启新对话');
+      } catch (err) {
+        showToast(`创建失败：${err.message}`, true);
+      } finally {
+        okBtn.disabled = false;
+        okBtn.textContent = '开启交接新对话';
+      }
+    };
+    return el;
+  }
+
+  async function openMobileHandoffModal(mode = 'create') {
+    const conv = state.activeConv;
+    if (!conv?.id) return;
+    if (mode === 'create' && (!Array.isArray(conv.messages) || conv.messages.length === 0)) {
+      showToast('当前对话暂无可提炼的内容', true);
+      return;
+    }
+    mobileHandoffModalCtx = { mode, convId: conv.id };
+    const modal = ensureMobileHandoffModal();
+    const titleEl = $('m-handoff-title');
+    const subEl = $('m-handoff-sub');
+    const inp = $('m-handoff-input');
+    const okBtn = $('btn-m-handoff-ok');
+
+    if (mode === 'edit-seed') {
+      titleEl.textContent = '查看 / 编辑交接摘要';
+      subEl.textContent = `来源：${conv.handoffFrom?.title || '先前对话'}`;
+      okBtn.textContent = '保存摘要';
+      inp.value = conv.forkContextSeed || '';
+      inp.disabled = false;
+      okBtn.disabled = false;
+      modal._syncStats?.();
+      modal.style.display = 'flex';
+      inp.focus();
+      return;
+    }
+
+    titleEl.textContent = '带摘要开新对话（交接续聊）';
+    subEl.textContent = `正在从电脑端提炼「${conv.title || '当前对话'}」核心摘要…`;
+    okBtn.textContent = '开启交接新对话';
+    inp.value = '';
+    inp.disabled = true;
+    okBtn.disabled = true;
+    modal._syncStats?.();
+    modal.style.display = 'flex';
+    try {
+      const r = await apiFetch(`/api/conversations/${encodeURIComponent(conv.id)}/handoff`, {
+        method: 'POST',
+        body: { previewOnly: true },
+        timeoutMs: 15000
+      });
+      if (!r?.ok) {
+        closeMobileHandoffModal();
+        showToast(r?.error || '提炼摘要失败', true);
+        return;
+      }
+      subEl.textContent = `原对话：${r.title || conv.title || '当前对话'} · 共 ${r.msgCount || conv.messages.length} 条消息`;
+      inp.value = r.summary || '';
+      inp.disabled = false;
+      okBtn.disabled = false;
+      modal._syncStats?.();
+      inp.focus();
+    } catch (err) {
+      closeMobileHandoffModal();
+      showToast(`提炼失败：${err.message}`, true);
+    }
+  }
+
   function renderFeed(stickIfNear = true) {
     const conv = state.activeConv;
     const inner = $('m-feed-inner');
@@ -4085,10 +4245,31 @@
 
     if (!conv || !conv.messages || conv.messages.length === 0) {
       inner.dataset.renderedConvId = '';
+      const hasSeed = Boolean(conv && !conv.conversationId && conv.forkContextSeed);
+      let handoffBannerHtml = '';
+      if (hasSeed) {
+        const seedText = String(conv.forkContextSeed || '');
+        const approxToks = Math.ceil(seedText.length * 0.5);
+        const fromTitle = conv.handoffFrom?.title || conv.forkedFrom?.title || '先前对话';
+        const preview = seedText.replace(/^#+\s*/gm, '').replace(/\s+/g, ' ').trim().slice(0, 150);
+        handoffBannerHtml = `<div class="m-handoff-banner">
+          <div class="m-handoff-head">
+            <span class="m-handoff-badge">交接续聊</span>
+            <span>已挂载「${esc(fromTitle)}」摘要</span>
+            <span class="m-handoff-meta">≈ ${approxToks.toLocaleString()} tokens · 首条自动附带</span>
+          </div>
+          <div class="m-handoff-preview">${esc(preview)}${seedText.length > 150 ? '…' : ''}</div>
+          <div class="m-handoff-actions">
+            <button class="m-handoff-btn" type="button" data-m-edit-handoff="1">查看 / 编辑摘要</button>
+            <button class="m-handoff-btn is-danger" type="button" data-m-clear-handoff="1">移除摘要</button>
+          </div>
+        </div>`;
+      }
       inner.innerHTML = `<div class="m-welcome">
         <h2>电脑端 Antigravity 已就绪</h2>
         <p>直接发送指令，电脑将实时执行并同步完整过程到手机</p>
         <div class="m-ws-pill" title="${esc(conv?.cwd || state.settings.cwd)}">📁 ${esc(conv?.cwd || state.settings.cwd || '默认工作区')}</div>
+        ${handoffBannerHtml}
         <div class="m-starter-grid">
           <div class="m-starter" data-starter="请分析当前工作区的项目结构并总结关键文件。"><div class="m-starter-t">分析项目结构</div><div class="m-starter-d">快速摸清电脑当前目录</div></div>
           <div class="m-starter" data-starter="请检查当前工作区的 git 状态与未提交变更。"><div class="m-starter-t">查看 Git 变更</div><div class="m-starter-d">审查本地代码改动</div></div>
@@ -7245,7 +7426,12 @@
           state.activeConv && (state.activeConv.messages?.length > 0 || (state.conversations || []).some((c) => c.id === state.activeConv.id))
             ? `<div>
                 <div class="s-sec-title">当前对话管理</div>
-                <div class="s-card">
+                <div class="s-card" style="gap:8px">
+                  ${
+                    state.activeConv.messages?.length > 0
+                      ? `<button class="c-btn-sec" id="btn-s-handoff-chat" type="button" style="height:36px;font-size:12.5px">🧾 带摘要开新对话（交接续聊）</button>`
+                      : ''
+                  }
                   <div class="s-btn-row-3">
                     <button class="c-btn-sec" id="btn-s-find-chat" type="button" style="height:36px;font-size:12.5px">🔍 搜索</button>
                     <button class="c-btn-sec" id="btn-s-export-md" type="button" style="height:36px;font-size:12.5px">导出 MD</button>
@@ -10155,8 +10341,49 @@
         return;
       }
       if (e.target.id === 'btn-s-git-ai-commit') {
-        closeSheet();
-        sendPrompt('请检查当前工作区的 git diff 和未提交变更，总结一段简洁规范的提交说明，并帮我执行 git add -A 与 git commit 提交。');
+        const btn = e.target;
+        if (state.aiCommitRunId) {
+          const runToCancel = state.aiCommitRunId;
+          btn.disabled = true;
+          btn.textContent = '取消中…';
+          apiFetch('/api/git/cancel-commit-msg', { method: 'POST', body: { runId: runToCancel }, timeoutMs: 8000 }).catch(() => {});
+          return;
+        }
+        const cwd = state.activeConv?.cwd || state.settings.cwd || '';
+        const commitBtn = $('btn-s-git-commit');
+        const msgInp = $('s-git-commit-msg');
+        const runId = `mgitmsg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        state.aiCommitRunId = runId;
+        if (commitBtn) commitBtn.disabled = true;
+        btn.textContent = '取消生成（AI 总结 Diff 中…）';
+        try {
+          const genRes = await apiFetch('/api/git/generate-commit-msg', {
+            method: 'POST',
+            body: { cwd, model: state.activeConv?.model || state.settings.model || '', runId },
+            timeoutMs: 52000
+          });
+          if (state.aiCommitRunId === runId) state.aiCommitRunId = '';
+          if (!genRes?.ok || !genRes.message) {
+            showToast(genRes?.error || 'AI 生成提交说明失败', !genRes?.cancelled);
+            renderSheetContent(true);
+            return;
+          }
+          const generatedMsg = String(genRes.message).trim();
+          if (msgInp) msgInp.value = generatedMsg;
+          btn.disabled = true;
+          btn.textContent = '提交中…';
+          const r = await apiFetch('/api/git/commit', {
+            method: 'POST',
+            body: { cwd, message: generatedMsg },
+            timeoutMs: 20000
+          });
+          showToast(r.ok ? `已提交 ${r.hash || ''}：${generatedMsg}` : (r.error || '提交失败（已保留说明）'), !r.ok);
+        } catch (err) {
+          showToast(`AI 提交失败：${err.message}`, true);
+        } finally {
+          if (state.aiCommitRunId === runId) state.aiCommitRunId = '';
+          renderSheetContent(true);
+        }
         return;
       }
       const discardBtn = e.target.closest('[data-git-discard]');
@@ -10173,6 +10400,11 @@
           showToast(`还原失败：${err.message}`, true);
         }
         renderSheetContent(true);
+        return;
+      }
+      if (e.target.id === 'btn-s-handoff-chat') {
+        closeSheet();
+        openMobileHandoffModal('create');
         return;
       }
       if (e.target.id === 'btn-s-find-chat') {
@@ -10312,6 +10544,31 @@
         if (box) {
           const isWrap = box.classList.toggle('wrap');
           wrapBtn.textContent = isWrap ? '不换行' : '换行';
+        }
+        return;
+      }
+      const editHandoffBtn = e.target.closest('[data-m-edit-handoff]');
+      if (editHandoffBtn) {
+        openMobileHandoffModal('edit-seed');
+        return;
+      }
+      const clearHandoffBtn = e.target.closest('[data-m-clear-handoff]');
+      if (clearHandoffBtn) {
+        const cur = state.activeConv;
+        if (cur && !cur.conversationId) {
+          apiFetch(`/api/conversations/${encodeURIComponent(cur.id)}/handoff-seed`, {
+            method: 'POST',
+            body: { summary: '' }
+          })
+            .then(async () => {
+              delete cur.forkContextSeed;
+              delete cur.handoffFrom;
+              if (cur.title && /\s*·\s*续$/.test(cur.title)) cur.title = '新对话';
+              renderFeed(false);
+              await refreshConversationsList().catch(() => {});
+              showToast('已移除继承摘要');
+            })
+            .catch((err) => showToast(`移除失败：${err.message}`, true));
         }
         return;
       }

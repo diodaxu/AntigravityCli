@@ -3713,10 +3713,21 @@ mark.find-highlight.active {
 }
 .step-row.st-done { color: var(--text-muted); }
 .step-row.st-in_progress { color: var(--text-primary); font-weight: 600; }
+.step-row.st-settled { color: var(--text-secondary); font-weight: 400; }
 .step-ic { width: 14px; text-align: center; font-weight: 700; }
 .step-ic.done { color: var(--success); }
 .step-ic.active { color: var(--accent); animation: pulse 1.2s infinite; }
+.step-ic.settled { color: var(--text-muted); opacity: 0.78; }
 .step-ic.failed { color: var(--danger); }
+.step-sync-note {
+  margin-left: auto;
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
 
 .insp-diag-card {
   padding: 8px 10px;
