@@ -143,7 +143,7 @@
     voiceRec: null,
     pendingSharePayload: null,
     userToggledStacks: new Map(),
-    userCollapsedSteps: new Set(),
+    userCollapsedSteps: new Map(),
     orchStripExpanded: true,
     activeWorkerInspect: null,
     expandedInlineWorkers: new Set(),
@@ -3570,7 +3570,21 @@
     return latest ? { steps: latest, firstIdx } : null;
   }
 
-  function renderMobileTaskStepsCard(steps, blockKey, isStreaming, isCollapsed, sig) {
+  function hasMobileCompletedNormalReply(msg, blocks) {
+    if (!msg || msg.streaming || msg.error) return false;
+    const textParts = [];
+    if (Array.isArray(blocks) && blocks.length > 0) {
+      for (const b of blocks) {
+        if (b && b.type === 'text' && b.text) textParts.push(b.text);
+      }
+    }
+    const plain = (textParts.length > 0 ? textParts.join('\n') : String(msg.text || '')).trim();
+    if (!plain) return false;
+    if (/已手动停止生成/.test(plain)) return false;
+    return true;
+  }
+
+  function renderMobileTaskStepsCard(steps, blockKey, isStreaming, isCollapsed, sig, isReplied = false) {
     const total = steps.length;
     const doneCnt = steps.filter((s) => s.status === 'done').length;
     const skippedCnt = steps.filter((s) => s.status === 'skipped').length;
@@ -3578,24 +3592,36 @@
     const inProgCnt = steps.filter((s) => s.status === 'in_progress').length;
     const completedCnt = doneCnt + skippedCnt;
     const allDone = completedCnt >= total && failedCnt === 0 && inProgCnt === 0;
+    const isRepliedUnsynced = Boolean(!isStreaming && isReplied && !allDone && failedCnt === 0);
     const pct = total > 0 ? Math.round((completedCnt / total) * 100) : 0;
     const headTitle = allDone ? '执行步骤' : isStreaming && inProgCnt > 0 ? '正在执行' : '执行步骤';
     const pillTxt = allDone
       ? `已完成 ${total}/${total}`
       : failedCnt > 0
       ? `已完成 ${completedCnt}/${total} · ${failedCnt} 异常`
+      : isRepliedUnsynced
+      ? `本轮已回复 · 清单停在 ${completedCnt}/${total}`
       : `已完成 ${completedCnt}/${total}`;
+    const pillCls = allDone ? ' is-done' : failedCnt > 0 ? ' is-fail' : isRepliedUnsynced ? ' is-settled' : '';
     const rows = steps
       .map((s, idx) => {
         const st = s.status;
         let icon = '<span class="m-ts-icon st-pending"></span>';
         let badge = '';
+        let itemExtra = '';
         if (st === 'done') icon = '<span class="m-ts-icon st-done">✓</span>';
         else if (st === 'in_progress') {
-          icon = isStreaming
-            ? '<span class="m-ts-icon st-running"><span class="m-ts-spin"></span></span>'
-            : '<span class="m-ts-icon st-paused"></span>';
-          badge = `<span class="m-ts-badge st-running">${isStreaming ? '进行中' : '未完结'}</span>`;
+          if (isStreaming) {
+            icon = '<span class="m-ts-icon st-running"><span class="m-ts-spin"></span></span>';
+            badge = '<span class="m-ts-badge st-running">进行中</span>';
+          } else if (isRepliedUnsynced) {
+            itemExtra = ' is-settled';
+            icon = '<span class="m-ts-icon st-settled"></span>';
+            badge = '<span class="m-ts-badge st-settled">未同步</span>';
+          } else {
+            icon = '<span class="m-ts-icon st-paused"></span>';
+            badge = '<span class="m-ts-badge st-running">未完结</span>';
+          }
         } else if (st === 'failed') {
           icon = '<span class="m-ts-icon st-failed">✕</span>';
           badge = '<span class="m-ts-badge st-failed">失败</span>';
@@ -3603,18 +3629,18 @@
           icon = '<span class="m-ts-icon st-skipped">—</span>';
           badge = '<span class="m-ts-badge st-skipped">已跳过</span>';
         }
-        return `<div class="m-ts-item st-${esc(st)}">${icon}<span class="m-ts-idx">${idx + 1}.</span><span class="m-ts-title">${esc(s.title)}</span>${badge}</div>`;
+        return `<div class="m-ts-item st-${esc(st)}${itemExtra}">${icon}<span class="m-ts-idx">${idx + 1}.</span><span class="m-ts-title">${esc(s.title)}</span>${badge}</div>`;
       })
       .join('');
-    return `<div class="m-task-steps-card${allDone ? ' is-complete' : ''}${isCollapsed ? ' collapsed' : ''}" data-steps-key="${esc(blockKey)}" data-block-key="${esc(blockKey)}" data-block-sig="${esc(sig)}">
+    return `<div class="m-task-steps-card${allDone ? ' is-complete' : ''}${isRepliedUnsynced ? ' is-settled' : ''}${isCollapsed ? ' collapsed' : ''}" data-steps-key="${esc(blockKey)}" data-block-key="${esc(blockKey)}" data-block-sig="${esc(sig)}">
       <div class="m-ts-head" data-toggle-steps="1">
         <div class="m-ts-head-left">
           <span class="m-ts-title-hdr">${esc(headTitle)}</span>
-          <span class="m-ts-pill${allDone ? ' is-done' : failedCnt > 0 ? ' is-fail' : ''}">${esc(pillTxt)}</span>
+          <span class="m-ts-pill${pillCls}">${esc(pillTxt)}</span>
         </div>
         <button class="m-ts-toggle" data-toggle-steps="1" type="button">${isCollapsed ? '展开' : '收起'}</button>
       </div>
-      <div class="m-ts-track"><div class="m-ts-fill${allDone ? ' is-done' : ''}" style="width:${pct}%"></div></div>
+      <div class="m-ts-track"><div class="m-ts-fill${allDone ? ' is-done' : isRepliedUnsynced ? ' is-settled' : ''}" style="width:${pct}%"></div></div>
       <div class="m-ts-list">${rows}</div>
     </div>`;
   }
@@ -3635,12 +3661,20 @@
       if (!stepsInfo || stepsEmitted) return;
       stepsEmitted = true;
       const stepsKey = `${msg.id || 'm'}-steps`;
-      const isCollapsed = state.userCollapsedSteps.has(stepsKey);
-      const sig = `${msg.streaming ? 1 : 0}|${isCollapsed ? 1 : 0}|` + stepsInfo.steps.map((s) => `${s.status}:${s.title}`).join('||');
+      const isReplied = hasMobileCompletedNormalReply(msg, blocks);
+      const completedCnt = stepsInfo.steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
+      const failedCnt = stepsInfo.steps.filter((s) => s.status === 'failed').length;
+      const inProgCnt = stepsInfo.steps.filter((s) => s.status === 'in_progress').length;
+      const allDone = completedCnt >= stepsInfo.steps.length && failedCnt === 0 && inProgCnt === 0;
+      const isRepliedUnsynced = Boolean(!msg.streaming && isReplied && !allDone && failedCnt === 0);
+      const isCollapsed = state.userCollapsedSteps.has(stepsKey)
+        ? Boolean(state.userCollapsedSteps.get(stepsKey))
+        : isRepliedUnsynced;
+      const sig = `${msg.streaming ? 1 : 0}|${isReplied ? 1 : 0}|${isCollapsed ? 1 : 0}|` + stepsInfo.steps.map((s) => `${s.status}:${s.title}`).join('||');
       segments.push({
         key: stepsKey,
         sig,
-        renderHtml: () => renderMobileTaskStepsCard(stepsInfo.steps, stepsKey, Boolean(msg.streaming), isCollapsed, sig)
+        renderHtml: () => renderMobileTaskStepsCard(stepsInfo.steps, stepsKey, Boolean(msg.streaming), isCollapsed, sig, isReplied)
       });
     };
 
@@ -7231,25 +7265,31 @@
           body.innerHTML = '<div style="text-align:center;color:var(--text-muted);padding:24px">当前工作区不是 Git 仓库</div>';
           return;
         }
+        const totalCount =
+          typeof gs.totalFiles === 'number' && gs.totalFiles >= gs.files.length ? gs.totalFiles : gs.files.length;
+        const truncNote = gs.truncated
+          ? `<div style="font-size:11.5px;color:var(--warn, #f59e0b);line-height:1.45">变更较多（共 ${totalCount} 个文件，列表仅展示前 ${gs.files.length} 个），上方按钮会提交全部 ${totalCount} 个变更；如需分批勾选请在电脑端操作。</div>`
+          : '';
         const topCard = `<div class="s-card" style="gap:8px">
           <div class="s-row">
-            <span>分支：<strong>${esc(gs.branch)}</strong> · ${gs.files.length > 0 ? `${gs.files.length} 个变更` : '<span style="color:var(--ok)">干净</span>'}</span>
+            <span>分支：<strong>${esc(gs.branch)}</strong> · ${totalCount > 0 ? `${totalCount} 个变更${gs.truncated ? `（展示前 ${gs.files.length}）` : ''}` : '<span style="color:var(--ok)">干净</span>'}</span>
             <button class="c-btn-sec" id="btn-s-git-pull" type="button" style="height:30px;padding:0 10px;font-size:12px">⬇ 拉取 Pull</button>
           </div>
           ${
-            gs.files.length > 0
+            totalCount > 0
               ? `<div class="c-row">
                    <input class="s-input" id="s-git-commit-msg" placeholder="输入提交说明 (git commit -m)…" autocomplete="off" />
-                   <button class="c-btn-primary" id="btn-s-git-commit" type="button" style="width:auto;height:40px;padding:0 12px;font-size:12.5px">提交</button>
+                   <button class="c-btn-primary" id="btn-s-git-commit" type="button" style="width:auto;height:40px;padding:0 12px;font-size:12.5px">提交全部 (${totalCount})</button>
                  </div>
-                 <button class="c-btn-sec" id="btn-s-git-ai-commit" type="button" style="height:34px;font-size:12px">✨ 让 AI 总结 Diff 并自动提交</button>`
+                 <button class="c-btn-sec" id="btn-s-git-ai-commit" type="button" style="height:34px;font-size:12px">✨ 让 AI 总结 Diff 并提交全部 (${totalCount})</button>
+                 ${truncNote}`
               : ''
           }
         </div>`;
         const filesHtml =
           gs.files.length > 0
             ? `<div>
-                <div class="s-sec-title">未提交变更（点击看 Diff）</div>
+                <div class="s-sec-title">${gs.truncated ? `未提交变更（展示前 ${gs.files.length} / 共 ${totalCount}，点击看 Diff）` : '未提交变更（点击看 Diff）'}</div>
                 <div style="display:flex;flex-direction:column;gap:6px">
                   ${gs.files
                     .map(
@@ -10349,8 +10389,7 @@
           const col = card.classList.toggle('collapsed');
           const key = card.dataset.stepsKey || '';
           if (key) {
-            if (col) state.userCollapsedSteps.add(key);
-            else state.userCollapsedSteps.delete(key);
+            state.userCollapsedSteps.set(key, col);
           }
           const btn = card.querySelector('.m-ts-toggle');
           if (btn) btn.textContent = col ? '展开' : '收起';

@@ -618,7 +618,8 @@ class MobileBridgeServer {
         messages: []
       };
     }
-    const cliData = convId && /^[0-9a-f-]{20,}$/i.test(convId) ? loadCliTranscript(convId) : null;
+    const hasCliId = Boolean(convId && /^[0-9a-f-]{20,}$/i.test(convId));
+    const cliData = hasCliId ? loadCliTranscript(convId) : null;
     if (saved && Array.isArray(saved.messages) && saved.messages.length > 0) {
       const cliIsNewer =
         cliData && cliData.messages.length > saved.messages.length && cliData.mtimeMs > (saved.updatedAt || 0) + 2000;
@@ -630,13 +631,13 @@ class MobileBridgeServer {
     const messages = cliData ? cliData.messages : [];
     return {
       id,
-      conversationId: convId,
-      title: meta?.title || (messages[0]?.text?.replace(/\s+/g, ' ').slice(0, 48) || 'CLI 对话'),
+      conversationId: hasCliId ? convId : null,
+      title: meta?.title || (messages[0]?.text?.replace(/\s+/g, ' ').slice(0, 48) || (hasCliId ? 'CLI 对话' : '新对话')),
       model: meta?.model || cliData?.model || settings.model,
       cwd: meta?.cwd || cliData?.cwd || settings.cwd,
       addDirs: Array.isArray(meta?.addDirs) ? meta.addDirs : [],
       pinned: Boolean(meta?.pinned),
-      source: meta?.source || 'cli',
+      source: meta?.source || (hasCliId ? 'cli' : 'desktop'),
       createdAt: meta?.createdAt || (cliData?.createdAt ? Date.parse(cliData.createdAt) || Date.now() : Date.now()),
       updatedAt: meta?.updatedAt || cliData?.mtimeMs || Date.now(),
       messages

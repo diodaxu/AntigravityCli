@@ -2927,6 +2927,7 @@
         const card = stepsToggle.closest('.task-steps-card');
         if (card) {
           const collapsed = card.classList.toggle('collapsed');
+          card.dataset.userToggled = '1';
           const hdr = card.querySelector('.ts-header');
           if (hdr) hdr.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
           const btn = card.querySelector('.ts-toggle-btn');

@@ -996,6 +996,7 @@ ipcMain.handle('git:generate-commit-msg', async (_e, { cwd, files, model } = {})
   let streamedText = '';
   let tempCliId = '';
   let errText = '';
+  let hasResultError = false;
 
   return await new Promise((resolve) => {
     let settled = false;
@@ -1034,15 +1035,20 @@ ipcMain.handle('git:generate-commit-msg', async (_e, { cwd, files, model } = {})
       {
         onEvent: (evt) => {
           if (evt?.conversation_id) tempCliId = evt.conversation_id;
-          if (evt?.event === 'step_update' && evt.step_update?.step_type === 'text' && typeof evt.step_update.text === 'string') {
-            streamedText = evt.step_update.text;
+          if (evt?.event === 'step_update' && evt.step_update) {
+            const su = evt.step_update;
+            if (su.step_type === 'agent_response' && typeof su.text_delta === 'string') {
+              streamedText += su.text_delta;
+            } else if (su.step_type === 'text' && typeof su.text === 'string') {
+              streamedText = su.text;
+            }
           } else if (evt?.event === 'result' && evt.result) {
             if (evt.result.conversation_id) tempCliId = evt.result.conversation_id;
-            if (typeof evt.result.response === 'string' && evt.result.response.trim()) {
+            if (evt.result.status === 'ERROR') {
+              hasResultError = true;
+              if (evt.result.error) errText = String(evt.result.error);
+            } else if (typeof evt.result.response === 'string' && evt.result.response.trim()) {
               finalText = evt.result.response;
-            }
-            if (evt.result.status === 'ERROR' && evt.result.error) {
-              errText = String(evt.result.error);
             }
           }
         },
@@ -1051,6 +1057,14 @@ ipcMain.handle('git:generate-commit-msg', async (_e, { cwd, files, model } = {})
           if (!errText && t) errText = String(t).trim().slice(0, 200);
         },
         onDone: (r) => {
+          if (r?.cancelled) {
+            finish({ ok: false, error: 'AI 生成提交说明已取消' });
+            return;
+          }
+          if (hasResultError || r?.ok === false) {
+            finish({ ok: false, error: errText || r?.error || r?.stderr || 'AI 生成提交说明失败' });
+            return;
+          }
           const raw = (finalText || streamedText || '').trim();
           const cleaned = raw
             .replace(/^```[^\n]*\n?/, '')
@@ -1447,14 +1461,14 @@ function getConversationFull(id) {
   const messages = cliData ? cliData.messages : [];
   const result = {
     id,
-    conversationId: convId,
-    title: meta?.title || (messages[0]?.text?.replace(/\s+/g, ' ').slice(0, 48) || 'CLI 对话'),
+    conversationId: hasCliId ? convId : null,
+    title: meta?.title || (messages[0]?.text?.replace(/\s+/g, ' ').slice(0, 48) || (hasCliId ? 'CLI 对话' : '新对话')),
     model: meta?.model || cliData?.model || settings.model,
     cwd: meta?.cwd || cliData?.cwd || settings.cwd,
     addDirs: Array.isArray(meta?.addDirs) ? meta.addDirs : [],
     pinned: Boolean(meta?.pinned),
     orchestrationMode: Boolean(meta?.orchestrationMode),
-    source: meta?.source || 'cli',
+    source: meta?.source || (hasCliId ? 'cli' : 'desktop'),
     createdAt: meta?.createdAt || (cliData?.createdAt ? Date.parse(cliData.createdAt) || Date.now() : Date.now()),
     updatedAt: meta?.updatedAt || cliData?.mtimeMs || Date.now(),
     messages

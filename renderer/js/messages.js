@@ -211,11 +211,22 @@
     return `执行进度 ${doneCnt}/${steps.length}…`;
   };
 
-  function getStepsFingerprint(steps, streaming) {
-    return `${streaming ? 1 : 0}|` + (steps || []).map((s) => `${s.status}:${s.title}`).join('||');
+  function hasCompletedNormalReply(msg) {
+    if (!msg || msg.streaming || msg.error) return false;
+    const plain = typeof AG.getAssistantPlainMarkdown === 'function'
+      ? AG.getAssistantPlainMarkdown(msg)
+      : String(msg.text || '');
+    const trimmed = String(plain || '').trim();
+    if (!trimmed) return false;
+    if (/已手动停止生成/.test(trimmed)) return false;
+    return true;
   }
 
-  function buildTaskStepsCardHtml(steps, blockKey, isStreaming, isCollapsed) {
+  function getStepsFingerprint(steps, streaming, isReplied) {
+    return `${streaming ? 1 : 0}|${isReplied ? 1 : 0}|` + (steps || []).map((s) => `${s.status}:${s.title}`).join('||');
+  }
+
+  function buildTaskStepsCardHtml(steps, blockKey, isStreaming, isCollapsed, isReplied = false) {
     const total = steps.length;
     const doneCnt = steps.filter((s) => s.status === 'done').length;
     const skippedCnt = steps.filter((s) => s.status === 'skipped').length;
@@ -223,6 +234,7 @@
     const inProgCnt = steps.filter((s) => s.status === 'in_progress').length;
     const completedCnt = doneCnt + skippedCnt;
     const allDone = completedCnt >= total && failedCnt === 0 && inProgCnt === 0;
+    const isRepliedUnsynced = Boolean(!isStreaming && isReplied && !allDone && failedCnt === 0);
     const pct = total > 0 ? Math.round((completedCnt / total) * 100) : 0;
 
     const headTitle = allDone
@@ -234,20 +246,31 @@
       ? `已完成 ${total}/${total}`
       : failedCnt > 0
       ? `已完成 ${completedCnt}/${total} · ${failedCnt} 异常`
+      : isRepliedUnsynced
+      ? `本轮已回复 · 清单停在 ${completedCnt}/${total}`
       : `已完成 ${completedCnt}/${total}`;
+    const pillCls = allDone ? 'is-done' : failedCnt > 0 ? 'is-fail' : isRepliedUnsynced ? 'is-settled' : '';
 
     const rowsHtml = steps
       .map((s, idx) => {
         const st = s.status;
         let iconHtml = '';
         let badgeHtml = '';
+        let itemExtraCls = '';
         if (st === 'done') {
           iconHtml = '<span class="ts-icon st-done" aria-label="已完成"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span>';
         } else if (st === 'in_progress') {
-          iconHtml = isStreaming
-            ? '<span class="ts-icon st-running" aria-label="进行中"><span class="ts-spin"></span></span>'
-            : '<span class="ts-icon st-paused" aria-label="进行中"></span>';
-          badgeHtml = `<span class="ts-badge st-running">${isStreaming ? '进行中' : '未完结'}</span>`;
+          if (isStreaming) {
+            iconHtml = '<span class="ts-icon st-running" aria-label="进行中"><span class="ts-spin"></span></span>';
+            badgeHtml = '<span class="ts-badge st-running">进行中</span>';
+          } else if (isRepliedUnsynced) {
+            itemExtraCls = ' is-settled';
+            iconHtml = '<span class="ts-icon st-settled" aria-label="未同步"></span>';
+            badgeHtml = '<span class="ts-badge st-settled" title="本轮已正常输出回复，模型未补调收尾步骤更新">未同步</span>';
+          } else {
+            iconHtml = '<span class="ts-icon st-paused" aria-label="未完结"></span>';
+            badgeHtml = '<span class="ts-badge st-running">未完结</span>';
+          }
         } else if (st === 'failed') {
           iconHtml = '<span class="ts-icon st-failed" aria-label="失败">✕</span>';
           badgeHtml = '<span class="ts-badge st-failed">失败</span>';
@@ -257,7 +280,7 @@
         } else {
           iconHtml = '<span class="ts-icon st-pending" aria-label="待执行"></span>';
         }
-        return `<div class="ts-item st-${AG.escapeHtml(st)}">
+        return `<div class="ts-item st-${AG.escapeHtml(st)}${itemExtraCls}">
           ${iconHtml}
           <span class="ts-idx">${idx + 1}.</span>
           <span class="ts-title">${AG.escapeHtml(s.title)}</span>
@@ -266,19 +289,19 @@
       })
       .join('');
 
-    const fp = getStepsFingerprint(steps, isStreaming);
-    return `<div class="task-steps-card ${allDone ? 'is-complete' : ''} ${isStreaming && inProgCnt > 0 ? 'is-live' : ''} ${isCollapsed ? 'collapsed' : ''}" data-block-key="${AG.escapeHtml(blockKey)}" data-steps-fp="${AG.escapeHtml(fp)}">
+    const fp = getStepsFingerprint(steps, isStreaming, isReplied);
+    return `<div class="task-steps-card ${allDone ? 'is-complete' : ''} ${isRepliedUnsynced ? 'is-settled' : ''} ${isStreaming && inProgCnt > 0 ? 'is-live' : ''} ${isCollapsed ? 'collapsed' : ''}" data-block-key="${AG.escapeHtml(blockKey)}" data-steps-fp="${AG.escapeHtml(fp)}">
       <div class="ts-header" data-toggle-steps="1" tabindex="0" role="button" aria-expanded="${isCollapsed ? 'false' : 'true'}">
         <div class="ts-head-left">
           <span class="ts-head-icon">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
           </span>
           <span class="ts-head-title">${AG.escapeHtml(headTitle)}</span>
-          <span class="ts-head-pill ${allDone ? 'is-done' : failedCnt > 0 ? 'is-fail' : ''}">${AG.escapeHtml(progressText)}</span>
+          <span class="ts-head-pill ${pillCls}">${AG.escapeHtml(progressText)}</span>
         </div>
         <button type="button" class="ts-toggle-btn" data-toggle-steps="1">${isCollapsed ? '展开' : '收起'}</button>
       </div>
-      <div class="ts-progress-track"><div class="ts-progress-fill ${allDone ? 'is-done' : ''}" style="width:${pct}%"></div></div>
+      <div class="ts-progress-track"><div class="ts-progress-fill ${allDone ? 'is-done' : isRepliedUnsynced ? 'is-settled' : ''}" style="width:${pct}%"></div></div>
       <div class="ts-list">${rowsHtml}</div>
     </div>`;
   }
@@ -726,12 +749,25 @@
           blocksEl.appendChild(nextEl);
         }
       } else if (unit.kind === 'task-steps') {
-        const fp = getStepsFingerprint(unit.steps, Boolean(msg.streaming));
+        const isReplied = hasCompletedNormalReply(msg);
+        const fp = getStepsFingerprint(unit.steps, Boolean(msg.streaming), isReplied);
         if (existing && existing.dataset.stepsFp === fp) {
           continue;
         }
-        const wasCollapsed = existing ? existing.classList.contains('collapsed') : false;
-        const nextEl = createElementFromHtml(buildTaskStepsCardHtml(unit.steps, unit.key, Boolean(msg.streaming), wasCollapsed));
+        const total = unit.steps.length;
+        const completedCnt = unit.steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
+        const failedCnt = unit.steps.filter((s) => s.status === 'failed').length;
+        const inProgCnt = unit.steps.filter((s) => s.status === 'in_progress').length;
+        const allDone = completedCnt >= total && failedCnt === 0 && inProgCnt === 0;
+        const isRepliedUnsynced = Boolean(!msg.streaming && isReplied && !allDone && failedCnt === 0);
+        const userToggled = existing?.dataset.userToggled === '1';
+        const isCollapsed = userToggled
+          ? existing.classList.contains('collapsed')
+          : isRepliedUnsynced;
+        const nextEl = createElementFromHtml(
+          buildTaskStepsCardHtml(unit.steps, unit.key, Boolean(msg.streaming), isCollapsed, isReplied)
+        );
+        if (userToggled) nextEl.dataset.userToggled = '1';
         if (existing) existing.replaceWith(nextEl);
         else blocksEl.appendChild(nextEl);
       } else if (unit.kind === 'checkpoint') {

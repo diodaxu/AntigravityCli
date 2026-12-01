@@ -664,17 +664,38 @@ async function getGitDiff(cwd, targetFile) {
   if (!cwd || !fs.existsSync(cwd)) return { ok: false, diff: '' };
   const topRes = await execText('git', ['rev-parse', '--show-toplevel'], { cwd, timeout: 4000 });
   const baseDir = topRes.ok && topRes.stdout.trim() ? path.resolve(topRes.stdout.trim()) : path.resolve(cwd);
-  const args = ['-c', 'core.quotePath=false', 'diff', '--no-color', '-U3'];
-  if (targetFile) args.push('--', targetFile);
-  let res = await execText('git', args, { cwd: baseDir, timeout: 6000 });
-  if (res.ok && res.stdout.trim()) {
-    return { ok: true, diff: res.stdout.slice(0, 60000), mode: 'unstaged' };
-  }
+  const unstagedArgs = ['-c', 'core.quotePath=false', 'diff', '--no-color', '-U3'];
   const stagedArgs = ['-c', 'core.quotePath=false', 'diff', '--cached', '--no-color', '-U3'];
-  if (targetFile) stagedArgs.push('--', targetFile);
-  res = await execText('git', stagedArgs, { cwd: baseDir, timeout: 6000 });
-  if (res.ok && res.stdout.trim()) {
-    return { ok: true, diff: res.stdout.slice(0, 60000), mode: 'staged' };
+  if (targetFile) {
+    unstagedArgs.push('--', targetFile);
+    stagedArgs.push('--', targetFile);
+  }
+  const [unstagedRes, stagedRes] = await Promise.all([
+    execText('git', unstagedArgs, { cwd: baseDir, timeout: 6000 }),
+    execText('git', stagedArgs, { cwd: baseDir, timeout: 6000 })
+  ]);
+  const unstagedDiff = unstagedRes.ok ? unstagedRes.stdout : '';
+  const stagedDiff = stagedRes.ok ? stagedRes.stdout : '';
+  const hasUnstaged = Boolean(unstagedDiff.trim());
+  const hasStaged = Boolean(stagedDiff.trim());
+
+  // When a file has BOTH staged and unstaged changes, show combined diff against HEAD so preview matches what commit will include
+  if (hasUnstaged && hasStaged) {
+    const headArgs = ['-c', 'core.quotePath=false', 'diff', 'HEAD', '--no-color', '-U3'];
+    if (targetFile) headArgs.push('--', targetFile);
+    const headRes = await execText('git', headArgs, { cwd: baseDir, timeout: 6000 });
+    if (headRes.ok && headRes.stdout.trim()) {
+      return { ok: true, diff: headRes.stdout.slice(0, 60000), mode: 'staged+unstaged' };
+    }
+    // Unborn HEAD fallback: include both staged and unstaged diffs so neither part is hidden
+    const combined = `${stagedDiff.trimEnd()}\n${unstagedDiff.trimStart()}`;
+    return { ok: true, diff: combined.slice(0, 60000), mode: 'staged+unstaged' };
+  }
+  if (hasUnstaged) {
+    return { ok: true, diff: unstagedDiff.slice(0, 60000), mode: 'unstaged' };
+  }
+  if (hasStaged) {
+    return { ok: true, diff: stagedDiff.slice(0, 60000), mode: 'staged' };
   }
   // Only return full-file + preview if Git explicitly reports this target as untracked (??)
   if (targetFile) {
@@ -2600,7 +2621,7 @@ class AgyRunner {
     const bin = findAgyBinary(customAgyPath);
     const args = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
 
-    if (conversationId) {
+    if (conversationId && !/^local-/i.test(String(conversationId))) {
       args.push('-r', conversationId);
     }
     if (model) {

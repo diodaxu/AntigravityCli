@@ -642,6 +642,10 @@ html, body {
   border-color: rgba(34, 197, 94, 0.3);
   background: linear-gradient(180deg, rgba(34, 197, 94, 0.06) 0%, var(--bg-surface) 100%);
 }
+.m-task-steps-card.is-settled {
+  border-color: var(--border);
+  background: var(--bg-surface);
+}
 .m-ts-head {
   display: flex;
   align-items: center;
@@ -677,6 +681,10 @@ html, body {
   background: rgba(239, 68, 68, 0.14);
   color: var(--danger);
 }
+.m-ts-pill.is-settled {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-muted);
+}
 .m-ts-toggle {
   border: 1px solid var(--border);
   background: transparent;
@@ -697,6 +705,9 @@ html, body {
 }
 .m-ts-fill.is-done {
   background: linear-gradient(90deg, #22c55e, #34d399);
+}
+.m-ts-fill.is-settled {
+  background: rgba(148, 163, 184, 0.42);
 }
 .m-ts-list {
   display: flex;
@@ -721,6 +732,11 @@ html, body {
   background: rgba(99, 102, 241, 0.11);
   color: var(--text-1);
   font-weight: 500;
+}
+.m-ts-item.st-in_progress.is-settled {
+  background: transparent;
+  color: var(--text-2);
+  font-weight: 400;
 }
 .m-ts-item.st-done { color: var(--text-1); }
 .m-ts-item.st-pending { color: var(--text-muted); }
@@ -763,6 +779,8 @@ html, body {
 .m-ts-badge.st-running { background: var(--accent-soft); color: var(--accent-text); }
 .m-ts-badge.st-failed { background: rgba(239, 68, 68, 0.16); color: var(--danger); }
 .m-ts-badge.st-skipped { background: rgba(148, 163, 184, 0.16); color: var(--text-muted); }
+.m-ts-badge.st-settled { background: rgba(148, 163, 184, 0.14); color: var(--text-muted); }
+.m-ts-icon.st-settled { border: 1.5px solid var(--text-muted); background: transparent; opacity: 0.72; }
 
 .tool-stack { display: flex; flex-direction: column; gap: 6px; }
 .tool-stack.is-quiet.collapsed .tool-stack-bar {
