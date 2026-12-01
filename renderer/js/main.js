@@ -341,7 +341,7 @@
   async function persistConversation(conv) {
     if (!conv) return;
     conv.updatedAt = Date.now();
-    if (AG.state.activeConv?.id === conv.id && Array.isArray(conv.messages) && conv.messages.length > 0) {
+    if (AG.state.activeConv?.id === conv.id && ((Array.isArray(conv.messages) && conv.messages.length > 0) || conv.forkContextSeed)) {
       saveLastActiveConvId(conv.id);
     }
     const msgs = Array.isArray(conv.messages) ? conv.messages : null;
@@ -404,7 +404,10 @@
 
     let cliPrompt = finalPrompt;
     if (!conv.conversationId && conv.forkContextSeed) {
-      cliPrompt = `[以下是从先前对话分支继承的历史上下文摘要，请在此基础上继续回答用户新问题]\n${conv.forkContextSeed}\n\n[用户当前输入]\n${finalPrompt}`;
+      const seedHeader = conv.handoffFrom
+        ? '[以下是从上一轮长对话交接继承的结构化上下文摘要，请直接在此基础上继续协助用户]'
+        : '[以下是从先前对话分支继承的历史上下文摘要，请在此基础上继续回答用户新问题]';
+      cliPrompt = `${seedHeader}\n${conv.forkContextSeed}\n\n[用户当前输入]\n${finalPrompt}`;
     }
 
     const displayText = typeof snapOpts.displayText === 'string' && snapOpts.displayText.trim()
@@ -414,7 +417,7 @@
     const wasOrchWrapped = Boolean(snapOpts.wasOrchWrapped);
 
     if (!conv.messages) conv.messages = [];
-    if (conv.messages.length === 0) {
+    if (conv.messages.length === 0 && !(conv.handoffFrom && conv.title && conv.title !== '新对话')) {
       const firstTitle = (rawText || displayText || attachments[0]?.name || '新对话').replace(/\s+/g, ' ');
       conv.title = firstTitle.length > 44 ? `${firstTitle.slice(0, 44)}…` : firstTitle;
     }
@@ -739,6 +742,472 @@
     await AG.openConversation(forked.id);
     AG.els.promptInput.focus();
     AG.showToast('已从该回合创建独立分支对话');
+  };
+
+  function compactSummarySnippet(raw, maxLen, keepTail = false) {
+    const clean = String(raw || '')
+      .replace(/```[\s\S]*?```/g, (m) => (m.length > 160 ? '[代码块已省略]' : m))
+      .replace(/\r\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    if (!clean) return '';
+    if (clean.length <= maxLen) return clean;
+    if (!keepTail || maxLen < 120) return `${clean.slice(0, maxLen).trimEnd()}…`;
+    const headLen = Math.floor(maxLen * 0.44);
+    const tailLen = maxLen - headLen - 4;
+    return `${clean.slice(0, headLen).trimEnd()}\n…\n${clean.slice(-tailLen).trimStart()}`;
+  }
+
+  function isCompletedToolExecution(tool) {
+    if (!tool || typeof tool !== 'object') return false;
+    if (tool.isError || tool.error) return false;
+    const st = String(tool.state || tool.status || '').trim().toUpperCase();
+    if (!st) return true;
+    return !/^(CANCELLED|CANCELED|ERROR|FAILED|REJECTED|DENIED|ACTIVE|RUNNING|PENDING)$/.test(st);
+  }
+
+  AG.buildConversationHandoffSummary = function buildConversationHandoffSummary(conv) {
+    if (!conv || !Array.isArray(conv.messages) || conv.messages.length === 0) return '';
+    const MAX_SUMMARY_CHARS = 3800;
+    const cwd = String(conv.cwd || '').trim();
+    const cwdNorm = cwd.replace(/[\\/]+$/, '');
+    const cwdLower = cwdNorm.toLowerCase();
+    const relPath = (fp) => {
+      const s = String(fp || '').trim();
+      if (!s) return '';
+      if (cwdLower && s.toLowerCase().startsWith(cwdLower)) {
+        const rest = s.slice(cwdNorm.length).replace(/^[\\/]+/, '');
+        if (rest) return rest;
+      }
+      return s;
+    };
+
+    const userTurns = conv.messages.filter((m) => m && m.role === 'user').length;
+    const bgLines = [
+      '## 交接背景',
+      `- 原对话：${conv.title || '未命名对话'}（共 ${userTurns} 轮）`
+    ];
+    if (cwd) bgLines.push(`- 工作区：${cwd}`);
+    if (Array.isArray(conv.addDirs) && conv.addDirs.length > 0) {
+      bgLines.push(`- 附加目录：${conv.addDirs.join('；')}`);
+    }
+    const bgSection = bgLines.join('\n');
+
+    // Extract latest completed update_steps checklist & completed write/edit touched files
+    let latestSteps = null;
+    const touchedMap = new Map();
+    for (const m of conv.messages) {
+      if (!m || m.role !== 'assistant') continue;
+      const blocks = AG.ensureMessageBlocks(m);
+      for (const b of blocks) {
+        if (b.type !== 'tool' || !b.tool) continue;
+        if (!isCompletedToolExecution(b.tool)) continue;
+        const tName = String(b.tool.name || '');
+        if (/update_steps/i.test(tName)) {
+          const steps = b.tool.parameters?.steps;
+          if (Array.isArray(steps) && steps.length > 0) latestSteps = steps;
+          continue;
+        }
+        if (/write|edit|replace|patch|notebook_edit/i.test(tName)) {
+          const fp = AG.extractToolFilePath(b.tool);
+          if (!fp) continue;
+          const prev = touchedMap.get(fp);
+          touchedMap.set(fp, { path: fp, count: (prev?.count || 0) + 1 });
+        }
+      }
+    }
+
+    const formatStepLine = (s) => {
+      const st = String(s?.status || '').toLowerCase();
+      const mark = st === 'done' ? 'x' : st === 'in_progress' ? '~' : st === 'failed' ? '!' : ' ';
+      const rawTitle = String(s?.title || '').replace(/\s+/g, ' ').trim();
+      if (!rawTitle) return '';
+      const title = rawTitle.length > 140 ? `${rawTitle.slice(0, 139)}…` : rawTitle;
+      return `- [${mark}] ${title}`;
+    };
+    // Filter from the full checklist first so unfinished items past index 12 are never dropped
+    const normalizedSteps = Array.isArray(latestSteps)
+      ? latestSteps
+          .map((s) => ({
+            status: String(s?.status || '').toLowerCase(),
+            line: formatStepLine(s)
+          }))
+          .filter((s) => s.line)
+      : [];
+    const unfinishedStepLines = normalizedSteps.filter((s) => s.status !== 'done').map((s) => s.line);
+    const doneStepsCount = normalizedSteps.filter((s) => s.status === 'done').length;
+
+    const touched = Array.from(touchedMap.values()).reverse().slice(0, 16);
+
+    // Collect up to last 5 non-empty turns
+    const rawTurns = [];
+    for (const m of conv.messages) {
+      if (!m) continue;
+      if (m.role === 'user') {
+        rawTurns.push({ userRaw: getUserCleanPrompt(m) || m.text || '', assistantRaw: '' });
+      } else if (m.role === 'assistant') {
+        const aRaw = AG.getAssistantPlainMarkdown(m) || (m.error ? `[错误] ${m.error}` : '');
+        if (rawTurns.length === 0) rawTurns.push({ userRaw: '', assistantRaw: aRaw });
+        else if (aRaw) rawTurns[rawTurns.length - 1].assistantRaw = aRaw;
+      }
+    }
+    const recentRawTurns = rawTurns.filter((t) => (t.userRaw || '').trim() || (t.assistantRaw || '').trim()).slice(-5);
+    const recentTurns = recentRawTurns.map((t, i) => {
+      const isLatest = i === recentRawTurns.length - 1;
+      return {
+        user: compactSummarySnippet(t.userRaw, isLatest ? 300 : 210, false),
+        assistant: compactSummarySnippet(t.assistantRaw, isLatest ? 620 : 360, true)
+      };
+    });
+
+    const formatTurnBlock = (t, num) => {
+      const parts = [`${num}. **用户**：${t.user || '（附件/指令）'}`];
+      if (t.assistant) parts.push(`   **结论**：${t.assistant.replace(/\n/g, '\n   ')}`);
+      return parts.join('\n');
+    };
+
+    // Priority 1: Reserve fixed floor for the latest turn so huge unfinished checklists never push it out or exceed MAX_SUMMARY_CHARS
+    let remaining = Math.max(0, MAX_SUMMARY_CHARS - bgSection.length);
+    const baseStepsHeader = '## 当前步骤进度';
+    const turnsHeaderReserve = 2 + '## 近期对话要点（最近 5 轮）'.length + 1;
+    const latestTurnIdealLen = recentTurns.length > 0
+      ? turnsHeaderReserve + formatTurnBlock(recentTurns[recentTurns.length - 1], 1).length
+      : 0;
+    const latestTurnFloor = recentTurns.length > 0
+      ? Math.min(latestTurnIdealLen, Math.max(220, Math.min(1000, Math.floor(remaining * 0.45))))
+      : 0;
+
+    // Priority 1a: Fit unfinished steps strictly within (remaining - latestTurnFloor)
+    const chosenUnfinishedLines = [];
+    let reservedStepsLen = 0;
+    let allUnfinishedIncluded = unfinishedStepLines.length === 0;
+    if (unfinishedStepLines.length > 0) {
+      const stepsBudget = Math.max(0, remaining - latestTurnFloor);
+      const headerCost = 2 + baseStepsHeader.length;
+      if (stepsBudget > headerCost + 16) {
+        let usedLen = headerCost;
+        for (let i = 0; i < unfinishedStepLines.length; i++) {
+          const line = unfinishedStepLines[i];
+          const moreAfter = unfinishedStepLines.length - i - 1;
+          const tailNote = moreAfter > 0 ? `- …等其余 ${moreAfter} 项未完成步骤` : '';
+          const tailReserve = tailNote ? 1 + tailNote.length : 0;
+          if (usedLen + 1 + line.length + tailReserve <= stepsBudget) {
+            chosenUnfinishedLines.push(line);
+            usedLen += 1 + line.length;
+          } else {
+            const omitted = unfinishedStepLines.length - chosenUnfinishedLines.length;
+            const omittedLine = `- …等其余 ${omitted} 项未完成步骤`;
+            if (omitted > 0 && usedLen + 1 + omittedLine.length <= stepsBudget) {
+              chosenUnfinishedLines.push(omittedLine);
+              usedLen += 1 + omittedLine.length;
+            }
+            break;
+          }
+        }
+        if (chosenUnfinishedLines.length > 0) {
+          reservedStepsLen = usedLen;
+          remaining -= reservedStepsLen;
+        }
+        allUnfinishedIncluded = chosenUnfinishedLines.length === unfinishedStepLines.length &&
+          chosenUnfinishedLines.every((l, idx) => l === unfinishedStepLines[idx]);
+      }
+    }
+
+    // Priority 1b: Fit latest turn conclusion strictly within remaining budget
+    const chosenTurns = [];
+    if (recentTurns.length > 0) {
+      const latestTurn = recentTurns[recentTurns.length - 1];
+      let latestText = formatTurnBlock(latestTurn, 1);
+      const maxLatestBody = Math.max(0, remaining - turnsHeaderReserve);
+      if (latestText.length > maxLatestBody && maxLatestBody > 40) {
+        const avail = Math.max(40, maxLatestBody - 28);
+        const uBudget = Math.min(180, Math.floor(avail * 0.34));
+        const aBudget = Math.max(24, avail - uBudget);
+        latestTurn.user = compactSummarySnippet(recentRawTurns[recentRawTurns.length - 1].userRaw, uBudget, false);
+        latestTurn.assistant = compactSummarySnippet(recentRawTurns[recentRawTurns.length - 1].assistantRaw, aBudget, true);
+        latestText = formatTurnBlock(latestTurn, 1);
+        if (latestText.length > maxLatestBody && latestTurn.assistant) {
+          const over = latestText.length - maxLatestBody + 2;
+          latestTurn.assistant = compactSummarySnippet(latestTurn.assistant, Math.max(20, latestTurn.assistant.length - over), true);
+          latestText = formatTurnBlock(latestTurn, 1);
+        }
+      }
+      if (turnsHeaderReserve + latestText.length <= remaining) {
+        chosenTurns.push(latestTurn);
+        remaining -= turnsHeaderReserve + latestText.length;
+
+        // Priority 2: Add older turns from newest to oldest while budget allows
+        for (let i = recentTurns.length - 2; i >= 0; i--) {
+          const candidateLen = 1 + formatTurnBlock(recentTurns[i], i + 1).length;
+          if (candidateLen <= remaining) {
+            chosenTurns.unshift(recentTurns[i]);
+            remaining -= candidateLen;
+          } else {
+            break;
+          }
+        }
+      }
+    }
+
+    // Priority 3: Fill touched files with remaining budget
+    const chosenFileLines = [];
+    if (touched.length > 0) {
+      const filesHeader = '## 涉及改动文件';
+      const headerCost = 2 + filesHeader.length;
+      if (remaining > headerCost + 16) {
+        let usedFilesLen = headerCost;
+        for (let i = 0; i < touched.length; i++) {
+          const f = touched[i];
+          const suffix = f.count > 1 ? ` (${f.count}次)` : '';
+          const line = `- ${relPath(f.path)}${suffix}`;
+          const moreAfter = touched.length - i - 1;
+          const tailNote = moreAfter > 0 ? `- …等其余 ${moreAfter} 个文件` : '';
+          const tailNoteCost = tailNote ? 1 + tailNote.length : 0;
+          if (usedFilesLen + 1 + line.length + tailNoteCost <= remaining) {
+            chosenFileLines.push(line);
+            usedFilesLen += 1 + line.length;
+          } else {
+            const omitted = touched.length - chosenFileLines.length;
+            const omittedLine = `- …等其余 ${omitted} 个文件`;
+            if (chosenFileLines.length > 0 && omitted > 0 && usedFilesLen + 1 + omittedLine.length <= remaining) {
+              chosenFileLines.push(omittedLine);
+              usedFilesLen += 1 + omittedLine.length;
+            }
+            break;
+          }
+        }
+        if (chosenFileLines.length > 0) {
+          remaining -= usedFilesLen;
+        }
+      }
+    }
+
+    // Priority 4: Fill completed steps if space remains, else show compact done count
+    let stepsSection = '';
+    if (normalizedSteps.length > 0) {
+      const fullStepLines = normalizedSteps.slice(0, 12).map((s) => s.line);
+      const canShowFullChecklist = allUnfinishedIncluded && normalizedSteps.length <= 12;
+      const fullStepsLen = canShowFullChecklist
+        ? 2 + baseStepsHeader.length + 1 + fullStepLines.join('\n').length
+        : Infinity;
+      const extraCostForFull = fullStepsLen - reservedStepsLen;
+      if (canShowFullChecklist && extraCostForFull <= remaining) {
+        stepsSection = `${baseStepsHeader}\n${fullStepLines.join('\n')}`;
+        remaining -= Math.max(0, extraCostForFull);
+      } else {
+        const compactStepLines = [];
+        if (doneStepsCount > 0) {
+          const doneSummaryLine = `- [x] 已完成 ${doneStepsCount} 项步骤`;
+          const extraCost = reservedStepsLen > 0
+            ? 1 + doneSummaryLine.length
+            : 2 + baseStepsHeader.length + 1 + doneSummaryLine.length;
+          if (extraCost <= remaining) {
+            compactStepLines.push(doneSummaryLine);
+            remaining -= extraCost;
+          }
+        }
+        compactStepLines.push(...chosenUnfinishedLines);
+        if (compactStepLines.length > 0) {
+          stepsSection = `${baseStepsHeader}\n${compactStepLines.join('\n')}`;
+        }
+      }
+    }
+
+    const filesSection = chosenFileLines.length > 0
+      ? `## 涉及改动文件\n${chosenFileLines.join('\n')}`
+      : '';
+    const turnsSection = chosenTurns.length > 0
+      ? `## 近期对话要点（最近 ${chosenTurns.length} 轮）\n${chosenTurns.map((t, idx) => formatTurnBlock(t, idx + 1)).join('\n')}`
+      : '';
+
+    return [bgSection, stepsSection, filesSection, turnsSection].filter(Boolean).join('\n\n').trim();
+  };
+
+  AG.createHandoffChat = async function createHandoffChat(summaryText, srcConv) {
+    const src = srcConv || AG.state.activeConv;
+    const summary = String(summaryText || '').trim();
+    if (!summary) {
+      AG.showToast('摘要内容不能为空', 'error');
+      return;
+    }
+    saveCurrentScrollPosition();
+    AG.saveCurrentDraft();
+    AG.closeFindBar();
+    AG.closeChatOutline?.();
+    AG.cancelPinScrollToBottom?.();
+
+    const baseTitle = String(src?.title || '新对话')
+      .replace(/\s*(?:·\s*续|\(分支.*\))+$/g, '')
+      .trim() || '新对话';
+    const nextOrch = Boolean(src?.orchestrationMode);
+    const nextConv = {
+      id: AG.uid(),
+      conversationId: null,
+      title: `${baseTitle} · 续`,
+      source: 'desktop',
+      model: src?.model || AG.state.settings.model || AG.state.models[0]?.id || '',
+      mode: src?.mode ?? AG.state.settings.mode ?? '',
+      effort: src?.effort ?? AG.state.settings.effort ?? '',
+      cwd: src?.cwd || AG.state.settings.cwd,
+      addDirs: Array.isArray(src?.addDirs) ? src.addDirs.slice() : [],
+      orchestrationMode: nextOrch,
+      pinned: false,
+      handoffFrom: { id: src?.id || '', title: src?.title || baseTitle },
+      forkContextSeed: summary,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      messages: []
+    };
+
+    await AG.api.saveConversation(prepareConvForSave(nextConv));
+    saveLastActiveConvId(nextConv.id);
+    await AG.refreshConversationList();
+    await AG.openConversation(nextConv.id);
+    AG.els.promptInput.focus();
+    AG.showToast('已携带交接摘要开启新对话，直接输入即可继续');
+  };
+
+  let handoffModalState = { mode: 'create', srcConv: null };
+
+  function ensureHandoffModalEl() {
+    let modal = document.getElementById('handoff-modal');
+    if (modal) return modal;
+    modal = document.createElement('div');
+    modal.id = 'handoff-modal';
+    modal.className = 'modal-backdrop';
+    modal.style.display = 'none';
+    modal.innerHTML = `
+      <div class="modal-card modal-card-handoff" role="dialog" aria-modal="true" aria-labelledby="handoff-modal-title">
+        <div class="modal-header">
+          <div>
+            <h2 id="handoff-modal-title">带摘要开新对话（交接续聊）</h2>
+            <span class="preview-subtitle" id="handoff-modal-subtitle">提炼核心上下文，以低 Token 占用无缝续聊</span>
+          </div>
+          <button type="button" class="icon-btn" id="btn-close-handoff-modal" title="关闭">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="handoff-modal-hint">以下摘要将在新对话发送<strong>第一条消息时</strong>自动附带给模型，你可以自由删改或补充待办事项：</div>
+          <textarea id="handoff-summary-input" class="handoff-modal-textarea" rows="14" spellcheck="false" placeholder="输入要交接给新对话的背景摘要..."></textarea>
+          <div class="handoff-meta-row">
+            <span id="handoff-summary-stats">0 字符 · ≈ 0 tokens</span>
+            <span class="handoff-meta-tip">保留当前工作区、附加目录与模型配置</span>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" id="btn-copy-handoff-summary">复制摘要</button>
+          <button type="button" class="btn-secondary" id="btn-cancel-handoff-modal">取消</button>
+          <button type="button" class="btn-primary" id="btn-confirm-handoff-modal">✨ 开启交接新对话</button>
+        </div>
+      </div>`;
+    document.body.appendChild(modal);
+
+    const textarea = modal.querySelector('#handoff-summary-input');
+    const statsEl = modal.querySelector('#handoff-summary-stats');
+    const syncStats = () => {
+      const val = textarea.value || '';
+      const toks = typeof AG.estimateDraftTokens === 'function' ? AG.estimateDraftTokens(val) : Math.ceil(val.length * 0.45);
+      statsEl.textContent = `${val.length.toLocaleString()} 字符 · ≈ ${toks.toLocaleString()} tokens`;
+    };
+    textarea.addEventListener('input', syncStats);
+    modal._syncStats = syncStats;
+
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) AG.closeHandoffModal();
+    });
+    modal.querySelector('#btn-close-handoff-modal').addEventListener('click', () => AG.closeHandoffModal());
+    modal.querySelector('#btn-cancel-handoff-modal').addEventListener('click', () => AG.closeHandoffModal());
+    modal.querySelector('#btn-copy-handoff-summary').addEventListener('click', () => {
+      const text = textarea.value.trim();
+      if (!text) return;
+      navigator.clipboard.writeText(text);
+      AG.showToast('已复制交接摘要');
+    });
+    modal.querySelector('#btn-confirm-handoff-modal').addEventListener('click', async () => {
+      const text = textarea.value.trim();
+      if (handoffModalState.mode === 'edit-seed') {
+        const cur = AG.state.activeConv;
+        if (cur && !cur.conversationId) {
+          if (text) {
+            cur.forkContextSeed = text;
+            await persistConversation(cur);
+            await AG.refreshConversationList();
+          } else {
+            delete cur.forkContextSeed;
+            delete cur.handoffFrom;
+            if (cur.title && /\s*·\s*续$/.test(cur.title)) cur.title = '新对话';
+            if (!Array.isArray(cur.messages) || cur.messages.length === 0) {
+              if (loadLastActiveConvId() === cur.id) saveLastActiveConvId('');
+              try {
+                await AG.api.deleteConversation(cur.id);
+              } catch {}
+              await AG.refreshConversationList();
+            } else {
+              await persistConversation(cur);
+              await AG.refreshConversationList();
+            }
+          }
+          AG.updateContextMeter();
+          await AG.renderAllMessages(false);
+          AG.showToast(text ? '已保存交接摘要' : '已移除交接摘要');
+        }
+        AG.closeHandoffModal();
+        return;
+      }
+      if (!text) {
+        AG.showToast('摘要内容不能为空', 'error');
+        textarea.focus();
+        return;
+      }
+      const srcConv = handoffModalState.srcConv;
+      AG.closeHandoffModal();
+      await AG.createHandoffChat(text, srcConv);
+    });
+    return modal;
+  }
+
+  AG.openHandoffModal = function openHandoffModal(opts = {}) {
+    AG.closeAllPopovers();
+    const mode = opts.mode === 'edit-seed' ? 'edit-seed' : 'create';
+    const conv = opts.conv || AG.state.activeConv;
+    if (mode === 'create') {
+      if (!conv || !Array.isArray(conv.messages) || conv.messages.length === 0) {
+        AG.showToast('当前对话暂无可提炼的内容', 'error');
+        return;
+      }
+    } else if (!conv || conv.conversationId) {
+      return;
+    }
+
+    handoffModalState = { mode, srcConv: conv };
+    const modal = ensureHandoffModalEl();
+    const titleEl = modal.querySelector('#handoff-modal-title');
+    const subEl = modal.querySelector('#handoff-modal-subtitle');
+    const confirmBtn = modal.querySelector('#btn-confirm-handoff-modal');
+    const textarea = modal.querySelector('#handoff-summary-input');
+
+    if (mode === 'edit-seed') {
+      titleEl.textContent = '查看 / 编辑交接摘要';
+      subEl.textContent = `来源：${conv.handoffFrom?.title || conv.forkedFrom?.title || '先前对话'}`;
+      confirmBtn.textContent = '保存摘要';
+      textarea.value = conv.forkContextSeed || '';
+    } else {
+      titleEl.textContent = '带摘要开新对话（交接续聊）';
+      subEl.textContent = `原对话：${conv.title || '新对话'} · 共 ${conv.messages.length} 条消息`;
+      confirmBtn.textContent = '✨ 开启交接新对话';
+      textarea.value = AG.buildConversationHandoffSummary(conv);
+    }
+    modal._syncStats?.();
+    modal.style.display = 'flex';
+    AG.onModalOpened(modal);
+    textarea.focus();
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+  };
+
+  AG.closeHandoffModal = function closeHandoffModal() {
+    const modal = document.getElementById('handoff-modal');
+    if (!modal || modal.style.display === 'none') return;
+    modal.style.display = 'none';
+    AG.onModalClosed(modal);
   };
 
   function recomputeStepUsage(msg) {
@@ -1282,6 +1751,16 @@
         });
         return;
       }
+      const collectCheckedGitCommitFiles = () => {
+        const gitFiles = AG.state.gitStatus?.files || [];
+        const selectedFiles = [];
+        for (const f of gitFiles) {
+          if (!AG.state.gitSelectedFiles.has(f.relPath)) continue;
+          if (f.oldRelPath) selectedFiles.push(f.oldRelPath);
+          selectedFiles.push(f.relPath);
+        }
+        return { gitFiles, selectedFiles };
+      };
       const gitCommitBtn = e.target.closest('[data-git-commit]');
       if (gitCommitBtn) {
         const inp = document.getElementById('insp-git-commit-msg');
@@ -1291,10 +1770,7 @@
           if (inp) inp.focus();
           return;
         }
-        const gitFiles = AG.state.gitStatus?.files || [];
-        const selectedFiles = gitFiles
-          .map((f) => f.relPath)
-          .filter((p) => AG.state.gitSelectedFiles.has(p));
+        const { gitFiles, selectedFiles } = collectCheckedGitCommitFiles();
         if (gitFiles.length > 0 && selectedFiles.length === 0) {
           AG.showToast('请至少勾选一个要提交的文件', 'error');
           return;
@@ -1302,7 +1778,8 @@
         const cwd = AG.state.activeConv?.cwd || AG.state.settings.cwd;
         gitCommitBtn.disabled = true;
         gitCommitBtn.textContent = '提交中…';
-        const filesArg = selectedFiles.length < gitFiles.length ? selectedFiles : undefined;
+        // Always pass explicit checked files so unseen files (>120) or pre-staged unchecked files are never swept into the commit
+        const filesArg = gitFiles.length > 0 ? selectedFiles : undefined;
         AG.api.gitCommit(cwd, msg, filesArg).then((res) => {
           if (res?.ok) {
             AG.showToast(`已提交 ${res.hash || ''}`);
@@ -1317,10 +1794,45 @@
       }
       const gitAiCommitBtn = e.target.closest('[data-git-ai-commit]');
       if (gitAiCommitBtn) {
-        AG.sendPrompt(
-          '请检查当前工作区的 git diff 和未提交变更，总结一段简洁规范的中文/英文 Commit Message，并帮我执行 git add -A 与 git commit 提交。',
-          { skipOrchWrap: true, attachments: [] }
-        );
+        if (gitAiCommitBtn.disabled) return;
+        const { gitFiles, selectedFiles } = collectCheckedGitCommitFiles();
+        if (gitFiles.length > 0 && selectedFiles.length === 0) {
+          AG.showToast('请至少勾选一个要提交的文件', 'error');
+          return;
+        }
+        const cwd = AG.state.activeConv?.cwd || AG.state.settings.cwd;
+        const inp = document.getElementById('insp-git-commit-msg');
+        const regularCommitBtn = AG.els.inspectorBody?.querySelector('[data-git-commit]');
+        gitAiCommitBtn.disabled = true;
+        if (regularCommitBtn) regularCommitBtn.disabled = true;
+        gitAiCommitBtn.textContent = '生成说明…';
+        const model = AG.state.activeConv?.model || AG.state.settings.model || '';
+        const filesArg = gitFiles.length > 0 ? selectedFiles : undefined;
+        (async () => {
+          try {
+            const genRes = await AG.api.generateGitCommitMessage(cwd, selectedFiles, model);
+            if (!genRes?.ok || !genRes.message) {
+              AG.showToast(genRes?.error || 'AI 生成提交说明失败', 'error');
+              return;
+            }
+            const generatedMsg = String(genRes.message).trim();
+            AG.state.gitCommitDraft = generatedMsg;
+            if (inp) inp.value = generatedMsg;
+            gitAiCommitBtn.textContent = '提交中…';
+            const commitRes = await AG.api.gitCommit(cwd, generatedMsg, filesArg);
+            if (commitRes?.ok) {
+              AG.showToast(`已提交 ${commitRes.hash || ''}：${generatedMsg}`);
+              AG.state.gitCommitDraft = '';
+              if (inp) inp.value = '';
+            } else {
+              AG.showToast(commitRes?.error || '提交失败（已保留生成的说明）', 'error');
+            }
+          } catch (err) {
+            AG.showToast(err?.message || 'AI 提交失败', 'error');
+          } finally {
+            AG.refreshInspector(true);
+          }
+        })();
         return;
       }
       const gitDiscardBtn = e.target.closest('[data-insp-gitdiscard]');
@@ -1841,6 +2353,12 @@
       if (compactBtn && !compactBtn.disabled) {
         AG.closeContextPopover();
         AG.sendPrompt('/compact');
+        return;
+      }
+      const handoffBtn = e.target.closest('#btn-handoff-new-chat');
+      if (handoffBtn && !handoffBtn.disabled) {
+        AG.closeContextPopover();
+        AG.openHandoffModal();
       }
     });
 
@@ -2255,6 +2773,38 @@
     });
 
     AG.els.messagesInner.addEventListener('click', async (e) => {
+      const editHandoffBtn = e.target.closest('[data-edit-handoff-seed]');
+      if (editHandoffBtn) {
+        e.stopPropagation();
+        AG.openHandoffModal({ mode: 'edit-seed' });
+        return;
+      }
+
+      const clearHandoffBtn = e.target.closest('[data-clear-handoff-seed]');
+      if (clearHandoffBtn) {
+        e.stopPropagation();
+        const cur = AG.state.activeConv;
+        if (cur && !cur.conversationId) {
+          delete cur.forkContextSeed;
+          delete cur.handoffFrom;
+          if (cur.title && /\s*·\s*续$/.test(cur.title)) cur.title = '新对话';
+          if (!Array.isArray(cur.messages) || cur.messages.length === 0) {
+            if (loadLastActiveConvId() === cur.id) saveLastActiveConvId('');
+            try {
+              await AG.api.deleteConversation(cur.id);
+            } catch {}
+            await AG.refreshConversationList();
+          } else {
+            await persistConversation(cur);
+            await AG.refreshConversationList();
+          }
+          AG.updateContextMeter();
+          await AG.renderAllMessages(false);
+          AG.showToast('已移除继承摘要');
+        }
+        return;
+      }
+
       const csaOpenInsp = e.target.closest('[data-csa-open-inspector]');
       if (csaOpenInsp) {
         e.stopPropagation();
@@ -3160,7 +3710,10 @@
         e.preventDefault();
         AG.openShortcuts();
       } else if (e.key === 'Escape') {
-        if (AG.els.cmdPaletteModal.style.display === 'flex') {
+        const handoffModalEl = document.getElementById('handoff-modal');
+        if (handoffModalEl && handoffModalEl.style.display === 'flex') {
+          AG.closeHandoffModal();
+        } else if (AG.els.cmdPaletteModal.style.display === 'flex') {
           AG.closeCommandPalette();
         } else if (AG.els.lightboxModal.style.display === 'flex') {
           AG.closeLightbox();

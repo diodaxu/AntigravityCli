@@ -10,6 +10,8 @@
       const blocks = AG.ensureMessageBlocks(m);
       for (const b of blocks) {
         if (b.type !== 'tool' || !b.tool) continue;
+        const st = String(b.tool.state || b.tool.status || '').trim().toUpperCase();
+        if (b.tool.isError || b.tool.error || /^(CANCELLED|CANCELED|ERROR|FAILED|REJECTED|DENIED)$/.test(st)) continue;
         const name = String(b.tool.name || '').toLowerCase();
         if (!/write|edit|replace|patch|notebook_edit/.test(name)) continue;
         const fp = AG.extractToolFilePath(b.tool);
@@ -523,8 +525,8 @@
       gs?.isRepo && gitFiles.length > 0
         ? `<div class="insp-git-commit-row">
              <input type="text" id="insp-git-commit-msg" placeholder="输入提交说明 (git commit -m)…" value="${AG.escapeHtml(AG.state.gitCommitDraft || '')}" />
-             <button type="button" class="insp-mini-btn" data-git-commit="1" title="暂存所选文件并提交">${selectedCount === gitFiles.length ? '提交' : `提交 (${selectedCount})`}</button>
-             <button type="button" class="insp-mini-btn" data-git-ai-commit="1" title="让 AI 审查当前 Diff 自动生成提交说明并提交">AI 提交</button>
+             <button type="button" class="insp-mini-btn" data-git-commit="1" title="暂存所选文件并提交">${selectedCount === gitFiles.length && !gs.truncated ? '提交' : `提交 (${selectedCount})`}</button>
+             <button type="button" class="insp-mini-btn" data-git-ai-commit="1" title="让 AI 根据已勾选文件 Diff 生成提交说明，并严格按勾选范围提交">AI 提交</button>
            </div>`
         : '';
 
@@ -1313,13 +1315,38 @@
         ? diag.pluginItems.map((l) => `<div class="insp-mono-item">${AG.escapeHtml(l)}</div>`).join('')
         : '<div class="insp-empty">暂未安装插件</div>';
 
+    const activeRules = Array.isArray(diag?.activeRules) ? diag.activeRules : [];
+    const rulesHtml =
+      activeRules.length > 0
+        ? activeRules
+            .map(
+              (r) => `<div class="insp-skill-card">
+                <div class="insp-skill-top">
+                  <div class="insp-rule-head">
+                    <span class="file-status-badge ${r.scope === '全局规则' ? 'st-art' : 'st-A'}">${r.scope === '全局规则' ? '全局' : '项目'}</span>
+                    <span class="insp-file-name">${AG.escapeHtml(r.label || r.name)}</span>
+                  </div>
+                  <div class="insp-skill-btns">
+                    <button type="button" class="insp-mini-btn" data-insp-preview="${AG.escapeHtml(r.path)}" title="应用内预览规则内容">预览</button>
+                    <button type="button" class="insp-mini-btn insp-icon-btn" data-insp-reveal="${AG.escapeHtml(r.path)}" title="在资源管理器中定位" aria-label="在资源管理器中定位">${FOLDER_SVG}</button>
+                  </div>
+                </div>
+                <div class="insp-skill-desc" title="${AG.escapeHtml(r.path)}">${AG.escapeHtml(AG.shortenPath(r.path))} · ${AG.formatFileSize(r.size || 0)}</div>
+              </div>`
+            )
+            .join('')
+        : '<div class="insp-empty">当前未检测到 GEMINI.md / AGENTS.md 规则文件</div>';
+
     const skillsHtml =
       localSkills.length > 0
         ? localSkills
             .map(
               (s) => `<div class="insp-skill-card">
                 <div class="insp-skill-top">
-                  <span class="ac-cmd">/${AG.escapeHtml(s.name)}</span>
+                  <div class="insp-rule-head">
+                    <span class="ac-cmd">/${AG.escapeHtml(s.name)}</span>
+                    ${s.pluginName ? `<span class="insp-skill-tag">${AG.escapeHtml(s.pluginName)}</span>` : s.category === '工作区 Skill' ? '<span class="insp-skill-tag">工作区</span>' : ''}
+                  </div>
                   <div class="insp-skill-btns">
                     <button type="button" class="insp-mini-btn" data-insert-cmd="${AG.escapeHtml(s.cmd)}" title="插入到输入框">使用</button>
                     ${s.skillPath ? `<button type="button" class="insp-mini-btn" data-insp-preview="${AG.escapeHtml(s.skillPath)}" title="查看 SKILL.md">文档</button>` : ''}
@@ -1329,7 +1356,7 @@
               </div>`
             )
             .join('')
-        : '<div class="insp-empty">未在工作区或全局目录发现本地 Skills</div>';
+        : '<div class="insp-empty">未在工作区、全局或插件目录发现本地 Skills</div>';
 
     const tplHtml =
       templates.length > 0
@@ -1354,6 +1381,12 @@
           <div>版本：<strong>${AG.escapeHtml(diag?.version ? `v${diag.version}` : '未知')}</strong></div>
           <div class="insp-diag-path" title="${AG.escapeHtml(diag?.binaryPath || '')}">${AG.escapeHtml(diag?.binaryPath || '')}</div>
         </div>
+      </div>
+      <div class="insp-section">
+        <div class="insp-section-head">
+          <span title="按工作区层级与全局配置目录扫描到的 GEMINI.md / AGENTS.md / rules/*.md（实际注入以 CLI 运行时为准）">发现的规则文件 (${activeRules.length})</span>
+        </div>
+        <div class="insp-list">${rulesHtml}</div>
       </div>
       <div class="insp-section">
         <div class="insp-section-head">

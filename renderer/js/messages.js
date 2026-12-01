@@ -867,6 +867,34 @@
   };
 
   function buildWelcomeHtml() {
+    const conv = AG.state.activeConv;
+    const hasSeed = Boolean(conv && !conv.conversationId && conv.forkContextSeed);
+    let handoffBannerHtml = '';
+    if (hasSeed) {
+      const seedText = String(conv.forkContextSeed || '');
+      const seedTokens = typeof AG.estimateDraftTokens === 'function' ? AG.estimateDraftTokens(seedText) : Math.ceil(seedText.length * 0.45);
+      const fromTitle = conv.handoffFrom?.title || conv.forkedFrom?.title || '先前对话';
+      const previewText = seedText
+        .replace(/^#+\s*/gm, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 180);
+      handoffBannerHtml = `<div class="handoff-seed-banner">
+        <div class="handoff-seed-head">
+          <div class="handoff-seed-title">
+            <span class="handoff-seed-badge">交接续聊</span>
+            <span>已挂载「${AG.escapeHtml(fromTitle)}」上下文摘要</span>
+            <span class="handoff-seed-meta">≈ ${seedTokens.toLocaleString()} tokens · 首条消息自动附带</span>
+          </div>
+          <div class="handoff-seed-actions">
+            <button type="button" class="handoff-seed-btn" data-edit-handoff-seed="1">查看 / 编辑</button>
+            <button type="button" class="handoff-seed-btn is-danger" data-clear-handoff-seed="1">移除摘要</button>
+          </div>
+        </div>
+        <div class="handoff-seed-preview">${AG.escapeHtml(previewText)}${seedText.length > 180 ? '…' : ''}</div>
+      </div>`;
+    }
+
     const recents = (AG.state.settings.recentWorkspaces || []).slice(0, 4);
     const recentHtml =
       recents.length > 0
@@ -893,6 +921,7 @@
         </div>
         <h1>Antigravity Desktop Workbench</h1>
         <p>多会话并发 · 块级无闪烁流式输出 · 排队自动续发 · 实时 Git Diff & Artifacts 工作台</p>
+        ${handoffBannerHtml}
         ${recentHtml}
         <div class="starter-grid">
           ${AG.STARTER_CARDS.map(

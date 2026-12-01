@@ -519,8 +519,15 @@
         return `\u0000CODE${idx}\u0000`;
       }
       const renderedCode = highlightCode(cleanCode, lang || '');
+      const isLongCode = lineCnt > 30;
+      const collapseHeadBtn = isLongCode
+        ? `<button class="md-copy-btn" data-m-toggle-code="1" type="button">展开</button>`
+        : '';
+      const collapseFootBar = isLongCode
+        ? `<div class="m-code-collapse-bar" data-m-toggle-code="1"><button type="button" class="m-code-expand-pill">展开全部 ${lineCnt} 行 ↓</button></div>`
+        : '';
       codeBlocks.push(
-        `<div class="md-code"><div class="md-code-head"><span>${esc(lang || 'code')}${lineCnt ? ` · ${lineCnt}行` : ''}</span><div class="md-code-acts"><button class="md-copy-btn" data-wrap-code="1" type="button">换行</button><button class="md-copy-btn" data-copy-b64="${b64}" type="button">复制</button></div></div><pre><code>${renderedCode}</code></pre></div>`
+        `<div class="md-code${isLongCode ? ' is-collapsible is-collapsed' : ''}" data-line-count="${lineCnt}"><div class="md-code-head"><span>${esc(lang || 'code')}${lineCnt ? ` · ${lineCnt}行` : ''}</span><div class="md-code-acts">${collapseHeadBtn}<button class="md-copy-btn" data-wrap-code="1" type="button">换行</button><button class="md-copy-btn" data-copy-b64="${b64}" type="button">复制</button></div></div><pre><code>${renderedCode}</code></pre>${collapseFootBar}</div>`
       );
       return `\u0000CODE${idx}\u0000`;
     });
@@ -541,6 +548,15 @@
       });
       r = r.replace(/!\[([^\]]*)\]\((file:\/\/[^)\s]+)\)/g, (_m, alt, href) => {
         const { filePath } = parseFileUriTarget(href);
+        const rawSrc = buildRawImageUrl(filePath);
+        if (rawSrc) {
+          return `<img class="md-inline-img" src="${esc(rawSrc)}" alt="${alt}" data-lightbox-src="${esc(rawSrc)}" data-lightbox-title="${alt || esc(shortName(filePath))}" data-lightbox-path="${esc(filePath)}" loading="lazy" />`;
+        }
+        return `<button class="md-file-link" data-preview-file="${esc(filePath)}" type="button">🖼️ ${alt || esc(shortName(filePath))}</button>`;
+      });
+      // Also support bare Windows (E:\...\img.png) & POSIX (/.../img.png) local image paths
+      r = r.replace(/!\[([^\]]*)\]\(([a-zA-Z]:[\\/][^)\r\n]+|\/[^)\r\n]+\.(?:png|jpe?g|gif|webp|bmp|svg))\)/gi, (_m, alt, rawLocal) => {
+        const filePath = String(rawLocal || '').replace(/&amp;/g, '&').trim();
         const rawSrc = buildRawImageUrl(filePath);
         if (rawSrc) {
           return `<img class="md-inline-img" src="${esc(rawSrc)}" alt="${alt}" data-lightbox-src="${esc(rawSrc)}" data-lightbox-title="${alt || esc(shortName(filePath))}" data-lightbox-path="${esc(filePath)}" loading="lazy" />`;
@@ -3212,8 +3228,33 @@
     showToast('已复制完整 Markdown 对话到剪贴板');
   }
 
-  function createNewChat(closeDrawerFlag = true) {
+  function createNewChat(closeDrawerFlag = true, opts = {}) {
+    const prevConv = state.activeConv;
+    const isInteractive = Boolean(opts && opts.interactive);
+    const alreadyBlank = Boolean(
+      prevConv &&
+      (!Array.isArray(prevConv.messages) || prevConv.messages.length === 0) &&
+      !prevConv.conversationId
+    );
+    if (isInteractive && alreadyBlank) {
+      if (closeDrawerFlag) closeDrawer();
+      closeInChatFind();
+      closeOutlineModal();
+      if (Native && typeof Native.vibrate === 'function') {
+        try { Native.vibrate(12); } catch {}
+      }
+      const inp = $('m-prompt-input');
+      const hasDraft = Boolean((inp && inp.value.trim()) || (state.attachedImages && state.attachedImages.length > 0));
+      showToast(hasDraft ? '当前已是新对话，点击右下角发送即可' : '当前已是新对话，可直接输入提问');
+      if (inp) {
+        try { inp.focus(); } catch {}
+      }
+      return;
+    }
+
     saveCurrentDraft();
+    closeInChatFind();
+    closeOutlineModal();
     state.convSyncGen++;
     state.feedLimit = 30;
     state.convStartIndex = 0;
@@ -3253,6 +3294,16 @@
       }
     }
     if (closeDrawerFlag) closeDrawer();
+    if (isInteractive) {
+      if (Native && typeof Native.vibrate === 'function') {
+        try { Native.vibrate(15); } catch {}
+      }
+      showToast('已新建空白对话');
+      const inp = $('m-prompt-input');
+      if (inp) {
+        try { inp.focus(); } catch {}
+      }
+    }
   }
 
   async function openConversation(id) {
@@ -3822,7 +3873,11 @@
         ? `<div class="msg-user-att">${m.attachments.map((a) => `<span class="msg-att-chip" data-preview-file="${esc(a.path || '')}">📎 ${esc(a.name || shortName(a.path))}</span>`).join('')}</div>`
         : '';
       const clk = fmtClock(m.timestamp);
-      return `<div class="msg-row user" data-msg-id="${msgIdAttr}" data-msg-idx="${idx}">${atts}<div class="msg-bubble-user">${esc(m.displayText ?? m.text ?? '')}</div><div class="msg-user-meta">${clk ? `<span>${clk}</span>` : ''}<button class="msg-foot-btn" data-copy-user="${idx}" type="button">复制</button><button class="msg-foot-btn" data-edit-user="${idx}" type="button">编辑</button></div></div>`;
+      const dispTxt = String(m.displayText ?? m.text ?? '');
+      const uLines = dispTxt ? dispTxt.split(/\r?\n/).length : 0;
+      const isLongUser = dispTxt.length > 420 || uLines > 10;
+      const uMeta = `${uLines > 1 ? `${uLines} 行 · ` : ''}${dispTxt.length} 字`;
+      return `<div class="msg-row user" data-msg-id="${msgIdAttr}" data-msg-idx="${idx}">${atts}<div class="msg-bubble-user${isLongUser ? ' is-collapsible is-collapsed' : ''}"${isLongUser ? ` data-collapse-meta="${esc(uMeta)}"` : ''}>${esc(dispTxt)}</div>${isLongUser ? `<button type="button" class="m-user-bubble-toggle" data-m-toggle-user="1">展开全部 (${esc(uMeta)}) ↓</button>` : ''}<div class="msg-user-meta">${clk ? `<span>${clk}</span>` : ''}<button class="msg-foot-btn" data-copy-user="${idx}" type="button">复制</button><button class="msg-foot-btn" data-edit-user="${idx}" type="button">编辑</button></div></div>`;
     }
     const runInfo = conv ? (state.activeRuns[conv.id] || (conv.conversationId && state.activeRuns[conv.conversationId])) : null;
     const elapsedTxt = m.streaming && runInfo?.startedAt ? `${((Date.now() - runInfo.startedAt) / 1000).toFixed(1)}s` : '';
@@ -8447,9 +8502,52 @@
     if (thinkCard && !thinkCard.classList.contains('open')) {
       thinkCard.classList.add('open');
     }
+    const collapsedCode = cur.closest('.md-code.is-collapsed');
+    if (collapsedCode) setMobileCodeCollapsed(collapsedCode, false);
+    const collapsedUser = cur.closest('.msg-bubble-user.is-collapsed');
+    if (collapsedUser) setMobileUserBubbleCollapsed(collapsedUser, false);
     $('m-find-cnt').textContent = `${state.findIdx + 1}/${arr.length}`;
     cur.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
+
+  function setMobileCodeCollapsed(codeEl, collapsed) {
+    if (!codeEl) return;
+    codeEl.classList.toggle('is-collapsed', collapsed);
+    const lines = Number(codeEl.dataset.lineCount) || 0;
+    const headBtn = codeEl.querySelector('.md-code-head [data-m-toggle-code]');
+    if (headBtn) headBtn.textContent = collapsed ? '展开' : '收起';
+    const pill = codeEl.querySelector('.m-code-expand-pill');
+    if (pill) pill.textContent = collapsed ? `展开全部 ${lines} 行 ↓` : '收起代码块 ↑';
+  }
+
+  function setMobileUserBubbleCollapsed(bubbleEl, collapsed) {
+    if (!bubbleEl) return;
+    bubbleEl.classList.toggle('is-collapsed', collapsed);
+    const row = bubbleEl.closest('.msg-row.user');
+    const btn = row?.querySelector('[data-m-toggle-user]');
+    const meta = bubbleEl.dataset.collapseMeta || '';
+    if (btn) btn.textContent = collapsed ? `展开全部 (${meta}) ↓` : '收起 ↑';
+  }
+
+  document.addEventListener('click', (e) => {
+    const codeTog = e.target.closest('[data-m-toggle-code]');
+    if (codeTog) {
+      const block = codeTog.closest('.md-code.is-collapsible');
+      if (block) {
+        e.stopPropagation();
+        setMobileCodeCollapsed(block, !block.classList.contains('is-collapsed'));
+      }
+      return;
+    }
+    const userTog = e.target.closest('[data-m-toggle-user]');
+    if (userTog) {
+      const bubble = userTog.closest('.msg-row.user')?.querySelector('.msg-bubble-user.is-collapsible');
+      if (bubble) {
+        e.stopPropagation();
+        setMobileUserBubbleCollapsed(bubble, !bubble.classList.contains('is-collapsed'));
+      }
+    }
+  });
 
   // On-demand Mobile Mermaid Diagram Renderer (lazy-fetched from PC bridge /vendor/mermaid.min.js)
   const mMermaidCache = new Map();
@@ -9278,8 +9376,8 @@
         if (h) switchToHost(h).catch(() => {});
       }
     };
-    $('btn-m-new-chat').onclick = () => createNewChat(false);
-    $('btn-d-new-chat').onclick = () => createNewChat(true);
+    $('btn-m-new-chat').onclick = () => createNewChat(false, { interactive: true });
+    $('btn-d-new-chat').onclick = () => createNewChat(true, { interactive: true });
     $('btn-header-sheet').onclick = (e) => {
       if (e.target.closest('#m-host-pill') && state.hosts.length > 1) {
         openDrawer();

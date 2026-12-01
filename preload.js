@@ -76,6 +76,7 @@ contextBridge.exposeInMainWorld('antigravityAPI', {
   getGitDiff: (cwd, file) => ipcRenderer.invoke('git:diff', { cwd, file }),
   gitPull: (cwd) => ipcRenderer.invoke('git:pull', cwd),
   gitCommit: (cwd, message, files) => ipcRenderer.invoke('git:commit', { cwd, message, files }),
+  generateGitCommitMessage: (cwd, files, model) => ipcRenderer.invoke('git:generate-commit-msg', { cwd, files, model }),
   gitDiscardFile: (cwd, file) => ipcRenderer.invoke('git:discard', { cwd, file }),
   listArtifacts: (conversationId) => ipcRenderer.invoke('artifacts:list', conversationId),
   getOrchestrationState: (payload) => ipcRenderer.invoke('orchestration:state', payload),

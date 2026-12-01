@@ -1017,14 +1017,20 @@
       <div class="quota-track cp-track"><div class="quota-fill ${levelCls}" style="width:${Math.min(100, info.pct).toFixed(1)}%"></div></div>
       <div class="cp-stats">
         <div class="cp-stat-row"><span>当前会话上下文</span><span>${info.latestContext.toLocaleString()}${info.compacted ? ' (已压缩)' : ''}</span></div>
+        ${info.seedTokens > 0 ? `<div class="cp-stat-row"><span>交接摘要预估</span><span>+${info.seedTokens.toLocaleString()}</span></div>` : ''}
         <div class="cp-stat-row"><span>当前草稿预估</span><span>+${info.draftTokens.toLocaleString()}</span></div>
         ${info.attachmentCount > 0 ? `<div class="cp-stat-row"><span>已附文件预估 (${info.attachmentCount})</span><span>+${(info.attachmentTokens || 0).toLocaleString()}</span></div>` : ''}
         <div class="cp-stat-row"><span>本会话累计输入 / 输出</span><span>↑${AG.formatNumber(info.totalIn)} ↓${AG.formatNumber(info.totalOut)}</span></div>
         <div class="cp-stat-row"><span>提示缓存命中率</span><span>${info.cacheHitRate}% (${AG.formatNumber(info.totalCache)})</span></div>
       </div>
-      <button class="cp-compact-btn" id="btn-compact-context" ${canCompact ? '' : 'disabled'} title="发送 /compact 压缩当前会话上下文">
-        一键压缩上下文 (/compact)
-      </button>`;
+      <div class="cp-actions">
+        <button class="cp-compact-btn" id="btn-compact-context" ${canCompact ? '' : 'disabled'} title="发送 /compact 压缩当前会话上下文">
+          一键压缩上下文 (/compact)
+        </button>
+        <button class="cp-handoff-btn" id="btn-handoff-new-chat" ${canCompact ? '' : 'disabled'} title="提炼当前会话结论、改动文件与任务进度，以轻量摘要开启全新对话">
+          ✨ 带摘要开新对话（轻量续聊）
+        </button>
+      </div>`;
   };
 
   AG.toggleContextPopover = function toggleContextPopover() {

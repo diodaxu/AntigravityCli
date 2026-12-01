@@ -640,8 +640,11 @@
         attachmentTokens += bytes > 0 ? Math.max(400, Math.min(4000, Math.ceil(bytes / 4))) : 600;
       }
     }
+    const seedTokens = (!conv?.conversationId && conv?.forkContextSeed)
+      ? AG.estimateDraftTokens(conv.forkContextSeed)
+      : 0;
     const draftTokens = AG.estimateDraftTokens(draftText);
-    const usedTokens = latestContext + draftTokens + attachmentTokens;
+    const usedTokens = latestContext + seedTokens + draftTokens + attachmentTokens;
     const limit = AG.getModelContextLimit(modelId, usedTokens);
     const ratio = limit > 0 ? Math.min(1, usedTokens / limit) : 0;
     const pct = ratio * 100;
@@ -652,6 +655,7 @@
       modelId,
       latestContext,
       compacted,
+      seedTokens,
       draftTokens,
       attachmentCount,
       attachmentTokens,

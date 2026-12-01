@@ -1331,6 +1331,120 @@ mark.find-highlight.active {
   background: var(--accent-soft);
 }
 
+.handoff-seed-banner {
+  width: 100%;
+  margin: 0 auto 18px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(99, 102, 241, 0.32);
+  background: var(--accent-soft);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.handoff-seed-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.handoff-seed-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.handoff-seed-badge {
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+}
+.handoff-seed-meta {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+.handoff-seed-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.handoff-seed-btn {
+  padding: 3px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: all 0.14s;
+}
+.handoff-seed-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+.handoff-seed-btn.is-danger:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.handoff-seed-preview {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.modal-card-handoff {
+  width: min(680px, 94vw);
+}
+.handoff-modal-hint {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+.handoff-modal-textarea {
+  width: 100%;
+  min-height: 280px;
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  resize: vertical;
+  outline: none;
+}
+.handoff-modal-textarea:focus {
+  border-color: var(--accent);
+}
+.handoff-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+.handoff-meta-tip {
+  font-family: var(--font-sans);
+}
+
 .starter-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
@@ -3236,6 +3350,12 @@ mark.find-highlight.active {
   color: var(--text-primary);
 }
 
+.cp-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .cp-compact-btn {
   width: 100%;
   height: 30px;
@@ -3253,6 +3373,28 @@ mark.find-highlight.active {
   color: #fff;
 }
 .cp-compact-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.cp-handoff-btn {
+  width: 100%;
+  height: 30px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s;
+}
+.cp-handoff-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+.cp-handoff-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -3572,6 +3714,24 @@ mark.find-highlight.active {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+}
+.insp-rule-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.insp-skill-tag {
+  padding: 1px 6px;
+  border-radius: 99px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
 }
 .insp-skill-btns {
   display: flex;

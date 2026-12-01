@@ -683,6 +683,7 @@
 
     const actions = [
       { id: 'act-new', icon: '✨', title: '新建对话', sub: '开启新对话（不中断后台任务）', badge: 'Ctrl+N', run: () => AG.createNewChat() },
+      { id: 'act-handoff', icon: '🧾', title: '带摘要开新对话（交接续聊）', sub: '提炼当前会话结论、改动文件与进度，以低上下文开启新对话', badge: '续聊', run: () => AG.openHandoffModal?.() },
       { id: 'act-sidechat', icon: '💬', title: AG.state.sideChatOpen ? '关闭侧边聊天' : '打开侧边聊天', sub: '旁路提问伴随抽屉（不打断主对话与队列）', badge: 'Ctrl+Shift+L', run: () => AG.setSideChatOpen && AG.setSideChatOpen(!AG.state.sideChatOpen) },
       { id: 'act-orch', icon: '🧩', title: AG.state.orchestrationMode ? '退出编排模式' : '开启编排模式 (Swarm)', sub: '多智能体协作编排视图', badge: '/swarm', run: () => AG.els.btnOrchMode?.click() },
       { id: 'act-nh', icon: '⚡', title: '套用 Neon + Hydrogen 双模型编排', sub: 'Neon 主控编排 + Hydrogen 高速执行', badge: '编排', run: () => AG.applyNeonHydrogenPreset() },

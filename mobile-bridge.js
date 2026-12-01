@@ -603,6 +603,21 @@ class MobileBridgeServer {
     const meta = this.storage.getConversationMeta(id);
     const saved = this.storage.loadConversationFile(id);
     const convId = saved?.conversationId || meta?.conversationId || id;
+    if (
+      saved &&
+      !saved.conversationId &&
+      Array.isArray(saved.messages) &&
+      saved.messages.length === 0 &&
+      (saved.forkContextSeed || saved.handoffFrom)
+    ) {
+      return {
+        ...saved,
+        ...(meta || {}),
+        id,
+        conversationId: null,
+        messages: []
+      };
+    }
     const cliData = convId && /^[0-9a-f-]{20,}$/i.test(convId) ? loadCliTranscript(convId) : null;
     if (saved && Array.isArray(saved.messages) && saved.messages.length > 0) {
       const cliIsNewer =
@@ -2004,7 +2019,7 @@ class MobileBridgeServer {
       }
     }
 
-    if (conv.messages.length === 0) {
+    if (conv.messages.length === 0 && !(conv.handoffFrom && conv.title && conv.title !== '新对话')) {
       const firstTitle = (cleanDisplay || attachments[0]?.name || '新对话').replace(/\s+/g, ' ');
       conv.title = firstTitle.length > 44 ? `${firstTitle.slice(0, 44)}…` : firstTitle;
     }
@@ -2017,6 +2032,14 @@ class MobileBridgeServer {
           : `- [上传文件，可用 read_file 查看] ${a.path}`
       );
       finalPrompt = `${effectivePrompt ? `${effectivePrompt}\n\n` : ''}参考文件：\n${refLines.join('\n')}`;
+    }
+
+    let cliPrompt = finalPrompt;
+    if (!conv.conversationId && conv.forkContextSeed) {
+      const seedHeader = conv.handoffFrom
+        ? '[以下是从上一轮长对话交接继承的结构化上下文摘要，请直接在此基础上继续协助用户]'
+        : '[以下是从先前对话分支继承的历史上下文摘要，请在此基础上继续回答用户新问题]';
+      cliPrompt = `${seedHeader}\n${conv.forkContextSeed}\n\n[用户当前输入]\n${finalPrompt}`;
     }
 
     const userMsg = {
@@ -2103,7 +2126,7 @@ class MobileBridgeServer {
     this.runner.runTurn(
       {
         runId,
-        prompt: finalPrompt,
+        prompt: cliPrompt,
         conversationId: conv.conversationId || null,
         model: conv.model || settings.model,
         cwd: conv.cwd || settings.cwd,

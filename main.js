@@ -13,8 +13,10 @@ const {
   getCliDiagnostics,
   listModels,
   discoverSkills,
+  getWorkspaceRuleAndSkillPreviewRoots,
   getGitStatus,
   getGitDiff,
+  getGitDiffSummaryForFiles,
   gitPull,
   gitCommitAll,
   gitDiscardFile,
@@ -571,15 +573,42 @@ ipcMain.handle('window:is-maximized', () => Boolean(mainWindow?.isMaximized()));
 
 function getDesktopAllowedPreviewRoots(convId = '') {
   const settings = storage.getSettings();
+  const home = os.homedir();
+  const cfgDir = path.join(home, '.gemini', 'config');
   const roots = [
     settings.cwd,
     storage.imagesDir,
     storage.uploadsDir,
-    path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain')
+    path.join(home, '.gemini', 'antigravity-cli', 'brain'),
+    path.join(home, '.gemini', 'antigravity-cli', 'skills'),
+    path.join(home, '.agents', 'skills'),
+    path.join(cfgDir, 'GEMINI.md'),
+    path.join(cfgDir, 'AGENTS.md'),
+    path.join(cfgDir, 'rules'),
+    path.join(cfgDir, 'skills')
   ];
+  // Allow previewing plugin SKILL.md files only (never plugin auth.json credentials)
+  try {
+    const pluginsDir = path.join(cfgDir, 'plugins');
+    if (fs.existsSync(pluginsDir)) {
+      for (const ent of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+        if (ent.isDirectory()) {
+          roots.push(path.join(pluginsDir, ent.name, 'skills'));
+        }
+      }
+    }
+  } catch {}
+  const addWorkspaceRuleAndSkillAncestors = (dir) => {
+    if (!dir) return;
+    roots.push(...getWorkspaceRuleAndSkillPreviewRoots(dir));
+  };
+  addWorkspaceRuleAndSkillAncestors(settings.cwd);
   const addConv = (c) => {
     if (!c || typeof c !== 'object') return;
-    if (c.cwd) roots.push(c.cwd);
+    if (c.cwd) {
+      roots.push(c.cwd);
+      addWorkspaceRuleAndSkillAncestors(c.cwd);
+    }
     if (Array.isArray(c.addDirs)) {
       for (const d of c.addDirs) roots.push(d);
     }
@@ -947,6 +976,99 @@ ipcMain.handle('git:commit', async (_e, { cwd, message, files }) => {
   return await gitCommitAll(cwd || storage.getSettings().cwd, message, files);
 });
 
+ipcMain.handle('git:generate-commit-msg', async (_e, { cwd, files, model } = {}) => {
+  const settings = storage.getSettings();
+  const targetCwd = cwd || settings.cwd;
+  const diffInfo = await getGitDiffSummaryForFiles(targetCwd, files);
+  if (!diffInfo.ok) return diffInfo;
+
+  const prompt = [
+    '请仅根据以下本次勾选文件的 Git 变更摘要，生成一条简洁规范的中文或 Conventional Commits 风格提交说明（如 feat: ... / fix: ...）。',
+    '严格要求：',
+    '1. 禁止调用任何工具、禁止执行任何命令；',
+    '2. 只输出最终那一行提交说明，不要代码块、不要引号、不要前后解释。',
+    '',
+    diffInfo.summary
+  ].join('\n');
+
+  const runId = `gitmsg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  let finalText = '';
+  let streamedText = '';
+  let tempCliId = '';
+  let errText = '';
+
+  return await new Promise((resolve) => {
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (tempCliId) {
+        try {
+          storage.deleteConversation(tempCliId);
+        } catch {}
+      }
+      resolve(res);
+    };
+    const timer = setTimeout(() => {
+      try {
+        runner.stopRun(runId);
+      } catch {}
+      finish({ ok: false, error: 'AI 生成提交说明超时，请稍后重试或手动填写' });
+    }, 45000);
+
+    runner.runTurn(
+      {
+        runId,
+        prompt,
+        conversationId: null,
+        model: model || settings.model || '',
+        cwd: diffInfo.repoRoot || targetCwd,
+        mode: 'plan',
+        effort: '',
+        skipPermissions: false,
+        sandbox: false,
+        addDirs: [],
+        customAgyPath: settings.customAgyPath
+      },
+      {
+        onEvent: (evt) => {
+          if (evt?.conversation_id) tempCliId = evt.conversation_id;
+          if (evt?.event === 'step_update' && evt.step_update?.step_type === 'text' && typeof evt.step_update.text === 'string') {
+            streamedText = evt.step_update.text;
+          } else if (evt?.event === 'result' && evt.result) {
+            if (evt.result.conversation_id) tempCliId = evt.result.conversation_id;
+            if (typeof evt.result.response === 'string' && evt.result.response.trim()) {
+              finalText = evt.result.response;
+            }
+            if (evt.result.status === 'ERROR' && evt.result.error) {
+              errText = String(evt.result.error);
+            }
+          }
+        },
+        onRawOutput: () => {},
+        onStderr: (t) => {
+          if (!errText && t) errText = String(t).trim().slice(0, 200);
+        },
+        onDone: (r) => {
+          const raw = (finalText || streamedText || '').trim();
+          const cleaned = raw
+            .replace(/^```[^\n]*\n?/, '')
+            .replace(/\n?```$/, '')
+            .split(/\r?\n/)
+            .map((l) => l.trim().replace(/^[-*•]\s+/, '').replace(/^["'`]+|["'`]+$/g, '').trim())
+            .find((l) => l.length > 0) || '';
+          if (!cleaned) {
+            finish({ ok: false, error: errText || r?.stderr || 'AI 未返回有效的提交说明' });
+            return;
+          }
+          finish({ ok: true, message: cleaned.slice(0, 120) });
+        }
+      }
+    );
+  });
+});
+
 ipcMain.handle('git:discard', async (_e, { cwd, file }) => {
   return await gitDiscardFile(cwd || storage.getSettings().cwd, file);
 });
@@ -1226,6 +1348,24 @@ function getConversationFull(id) {
   const saved = storage.loadConversationFile(id);
   const convId = saved?.conversationId || meta?.conversationId || id;
   const hasCliId = Boolean(convId && /^[0-9a-f-]{20,}$/i.test(convId));
+
+  if (
+    saved &&
+    !saved.conversationId &&
+    Array.isArray(saved.messages) &&
+    saved.messages.length === 0 &&
+    (saved.forkContextSeed || saved.handoffFrom)
+  ) {
+    const result = {
+      ...saved,
+      ...(meta || {}),
+      id,
+      conversationId: null,
+      messages: []
+    };
+    setConvFullCache(id, { sig: cacheKeySig, conv: result });
+    return result;
+  }
 
   if (saved && Array.isArray(saved.messages) && saved.messages.length > 0) {
     let cliData = null;

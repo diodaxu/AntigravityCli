@@ -119,7 +119,8 @@ async function getCliDiagnostics(customAgyPath, cwd) {
     mcpItems: parseLines(mcpRes.stdout),
     pluginRaw: (pluginRes.stdout || pluginRes.stderr || '').trim(),
     pluginItems: parseLines(pluginRes.stdout),
-    agentItems: parseLines(agentRes.stdout)
+    agentItems: parseLines(agentRes.stdout),
+    activeRules: discoverActiveRules(cwd)
   };
 }
 
@@ -200,6 +201,132 @@ function parseFrontmatter(content) {
   return result;
 }
 
+function getWorkspaceHierarchyDirs(cwd) {
+  if (!cwd || !fs.existsSync(cwd)) return [];
+  const dirs = [];
+  const homeNorm = path.resolve(os.homedir()).toLowerCase();
+  let cur = path.resolve(cwd);
+  for (let depth = 0; depth < 8; depth++) {
+    dirs.push(cur);
+    if (fs.existsSync(path.join(cur, '.git'))) break;
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur) break;
+    if (parent.toLowerCase() === homeNorm) break;
+    cur = parent;
+  }
+  return dirs;
+}
+
+const WORKSPACE_RULE_FILES = ['GEMINI.md', 'AGENTS.md'];
+const WORKSPACE_RULE_DIRS = [
+  ['.agents', 'rules'],
+  ['.agent', 'rules']
+];
+const WORKSPACE_SKILL_DIRS = [
+  ['.agents', 'skills'],
+  ['.agent', 'skills'],
+  ['.antigravity', 'skills']
+];
+
+function getWorkspaceRuleAndSkillPreviewRoots(cwd) {
+  const roots = [];
+  const hierarchy = getWorkspaceHierarchyDirs(cwd);
+  for (let i = 1; i < hierarchy.length; i++) {
+    const anc = hierarchy[i];
+    for (const file of WORKSPACE_RULE_FILES) roots.push(path.join(anc, file));
+    for (const segs of WORKSPACE_RULE_DIRS) roots.push(path.join(anc, ...segs));
+    for (const segs of WORKSPACE_SKILL_DIRS) roots.push(path.join(anc, ...segs));
+  }
+  return roots;
+}
+
+function discoverActiveRules(cwd) {
+  const rules = [];
+  const seen = new Set();
+  const pushRuleFile = (filePath, scope, label) => {
+    try {
+      if (!filePath || !fs.existsSync(filePath)) return;
+      const resolved = path.resolve(filePath);
+      const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+      if (seen.has(key)) return;
+      const st = fs.statSync(resolved);
+      if (!st.isFile()) return;
+      seen.add(key);
+      rules.push({
+        name: path.basename(resolved),
+        path: resolved,
+        scope,
+        label: label || path.basename(resolved),
+        size: st.size || 0
+      });
+    } catch {}
+  };
+
+  const scanRulesDir = (dirPath, scope) => {
+    try {
+      if (!fs.existsSync(dirPath)) return;
+      const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+      for (const ent of entries) {
+        if (ent.isFile() && /\.md$/i.test(ent.name)) {
+          pushRuleFile(path.join(dirPath, ent.name), scope, ent.name);
+        }
+      }
+    } catch {}
+  };
+
+  const hierarchy = getWorkspaceHierarchyDirs(cwd);
+  for (let i = 0; i < hierarchy.length; i++) {
+    const dir = hierarchy[i];
+    const scope = i === 0 ? '项目规则' : '父级规则';
+    for (const file of WORKSPACE_RULE_FILES) {
+      pushRuleFile(path.join(dir, file), scope, file);
+    }
+    for (const segs of WORKSPACE_RULE_DIRS) {
+      scanRulesDir(path.join(dir, ...segs), scope);
+    }
+  }
+
+  const globalCfgDir = path.join(os.homedir(), '.gemini', 'config');
+  for (const file of WORKSPACE_RULE_FILES) {
+    pushRuleFile(path.join(globalCfgDir, file), '全局规则', `${file} (全局)`);
+  }
+  scanRulesDir(path.join(globalCfgDir, 'rules'), '全局规则');
+
+  return rules;
+}
+
+function getEnabledPluginSkillRoots() {
+  const cfgDir = path.join(os.homedir(), '.gemini', 'config');
+  const pluginsDir = path.join(cfgDir, 'plugins');
+  if (!fs.existsSync(pluginsDir)) return [];
+
+  let pluginCfg = {};
+  try {
+    const cfgPath = path.join(cfgDir, 'config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      if (parsed && parsed.plugins && typeof parsed.plugins === 'object') {
+        pluginCfg = parsed.plugins;
+      }
+    }
+  } catch {}
+
+  const roots = [];
+  try {
+    const entries = fs.readdirSync(pluginsDir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const pName = ent.name;
+      if (pluginCfg[pName] && pluginCfg[pName].enabled === false) continue;
+      const skillsDir = path.join(pluginsDir, pName, 'skills');
+      if (fs.existsSync(skillsDir)) {
+        roots.push({ dir: skillsDir, category: `插件 Skill (${pName})`, pluginName: pName });
+      }
+    }
+  } catch {}
+  return roots;
+}
+
 function discoverSkills(cwd, userTemplates = []) {
   const builtinSlash = [
     { cmd: '/plan ', name: 'plan', desc: '先制定详细步骤方案，确认后再执行', category: 'CLI' },
@@ -214,9 +341,15 @@ function discoverSkills(cwd, userTemplates = []) {
   ];
 
   const skillRoots = [];
-  if (cwd && fs.existsSync(cwd)) {
-    skillRoots.push({ dir: path.join(cwd, '.agents', 'skills'), category: '工作区 Skill' });
-    skillRoots.push({ dir: path.join(cwd, '.antigravity', 'skills'), category: '工作区 Skill' });
+  const hierarchy = getWorkspaceHierarchyDirs(cwd);
+  for (const dir of hierarchy) {
+    for (const segs of WORKSPACE_SKILL_DIRS) {
+      skillRoots.push({ dir: path.join(dir, ...segs), category: '工作区 Skill' });
+    }
+  }
+  skillRoots.push({ dir: path.join(os.homedir(), '.gemini', 'config', 'skills'), category: '全局 Skill' });
+  for (const pr of getEnabledPluginSkillRoots()) {
+    skillRoots.push(pr);
   }
   skillRoots.push({ dir: path.join(os.homedir(), '.agents', 'skills'), category: '全局 Skill' });
   skillRoots.push({ dir: path.join(os.homedir(), '.gemini', 'antigravity-cli', 'skills'), category: '全局 Skill' });
@@ -250,6 +383,7 @@ function discoverSkills(cwd, userTemplates = []) {
           name,
           desc,
           category: root.category,
+          pluginName: root.pluginName || '',
           skillPath: skillFile
         });
       } catch {}
@@ -294,21 +428,27 @@ async function getGitStatus(cwd) {
   for (const line of statusRes.stdout.split(/\r?\n/)) {
     if (!line || line.length < 4) continue;
     const xy = line.slice(0, 2);
-    let relPath = unquoteGitPath(line.slice(3));
-    if (relPath.includes(' -> ')) {
-      relPath = unquoteGitPath(relPath.split(' -> ').pop());
+    let rawPathPart = line.slice(3);
+    let oldRelPath = '';
+    let relPath = unquoteGitPath(rawPathPart);
+    if (rawPathPart.includes(' -> ')) {
+      const parts = rawPathPart.split(' -> ');
+      oldRelPath = unquoteGitPath(parts[0]);
+      relPath = unquoteGitPath(parts[parts.length - 1]);
     }
     let status = 'M';
     if (xy.includes('?')) status = '?';
     else if (xy.includes('A')) status = 'A';
     else if (xy.includes('D')) status = 'D';
     else if (xy.includes('R')) status = 'R';
-    files.push({
+    const item = {
       status,
       xy: xy.trim() || status,
       relPath,
       fullPath: path.join(repoRoot, relPath)
-    });
+    };
+    if (oldRelPath && oldRelPath !== relPath) item.oldRelPath = oldRelPath;
+    files.push(item);
   }
 
   return {
@@ -334,6 +474,23 @@ async function gitPull(cwd) {
   return { ok: true, message: out || '已是最新代码', stdout: res.stdout, stderr: res.stderr };
 }
 
+function normalizeRepoRelFiles(repoRoot, files) {
+  const seen = new Set();
+  const safeFiles = [];
+  for (const rawFile of files.slice(0, 1000)) {
+    const f = String(rawFile || '').trim();
+    if (!f) continue;
+    const absTarget = path.resolve(repoRoot, f);
+    const relCheck = path.relative(repoRoot, absTarget);
+    if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) continue;
+    const norm = relCheck.replace(/\\/g, '/');
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    safeFiles.push(norm);
+  }
+  return safeFiles;
+}
+
 async function gitCommitAll(cwd, message, files = null) {
   const msg = String(message || '').trim();
   if (!msg) return { ok: false, error: '提交说明不能为空' };
@@ -342,32 +499,70 @@ async function gitCommitAll(cwd, message, files = null) {
   if (!topRes.ok || !topRes.stdout.trim()) return { ok: false, error: '当前目录不是 Git 仓库' };
   const repoRoot = path.resolve(topRes.stdout.trim());
 
-  let addArgs = ['add', '-A'];
-  if (Array.isArray(files) && files.length > 0) {
-    const safeFiles = [];
-    for (const rawFile of files.slice(0, 500)) {
-      const f = String(rawFile || '').trim();
-      if (!f) continue;
-      const absTarget = path.resolve(repoRoot, f);
-      const relCheck = path.relative(repoRoot, absTarget);
-      if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) continue;
-      safeFiles.push(relCheck.replace(/\\/g, '/'));
+  const hasExplicitFiles = Array.isArray(files);
+  let safeFiles = null;
+  if (hasExplicitFiles) {
+    if (files.length === 0) {
+      return { ok: false, error: '请至少选择一个要提交的文件' };
     }
+    safeFiles = normalizeRepoRelFiles(repoRoot, files);
     if (safeFiles.length === 0) {
       return { ok: false, error: '没有有效的文件路径可供暂存' };
     }
-    addArgs = ['add', '--', ...safeFiles];
   }
 
-  const addRes = await execText('git', addArgs, { cwd: repoRoot, timeout: 10000 });
-  if (!addRes.ok) {
-    return { ok: false, error: (addRes.stderr || addRes.error || 'git add 失败').trim() };
+  if (safeFiles) {
+    // Only pass paths that still exist on disk OR still exist in the Git index to `git add`.
+    // Paths already deleted from both worktree and index (e.g. `git rm` or old path of `git mv`)
+    // would cause `git add` to fail with `did not match any files`, yet must remain in `safeFiles`
+    // for `git diff --cached` and `git commit --`.
+    const toStage = [];
+    const missingOnDisk = [];
+    for (const rel of safeFiles) {
+      if (fs.existsSync(path.join(repoRoot, rel))) {
+        toStage.push(rel);
+      } else {
+        missingOnDisk.push(rel);
+      }
+    }
+    if (missingOnDisk.length > 0) {
+      const idxRes = await execText(
+        'git',
+        ['-c', 'core.quotePath=false', 'ls-files', '-z', '--', ...missingOnDisk],
+        { cwd: repoRoot, timeout: 5000 }
+      );
+      if (idxRes.ok && idxRes.stdout) {
+        const stillInIndex = idxRes.stdout
+          .split('\0')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        for (const rel of stillInIndex) {
+          toStage.push(rel);
+        }
+      }
+    }
+    if (toStage.length > 0) {
+      const addRes = await execText('git', ['add', '--', ...toStage], { cwd: repoRoot, timeout: 10000 });
+      if (!addRes.ok) {
+        return { ok: false, error: (addRes.stderr || addRes.error || 'git add 失败').trim() };
+      }
+    }
+  } else {
+    const addRes = await execText('git', ['add', '-A'], { cwd: repoRoot, timeout: 10000 });
+    if (!addRes.ok) {
+      return { ok: false, error: (addRes.stderr || addRes.error || 'git add 失败').trim() };
+    }
   }
-  const diffCheck = await execText('git', ['diff', '--cached', '--quiet'], { cwd: repoRoot, timeout: 5000 });
+
+  const diffCheckArgs = safeFiles
+    ? ['diff', '--cached', '--quiet', '--', ...safeFiles]
+    : ['diff', '--cached', '--quiet'];
+  const diffCheck = await execText('git', diffCheckArgs, { cwd: repoRoot, timeout: 5000 });
   if (diffCheck.ok) {
-    return { ok: false, error: '当前工作区没有可提交的变更' };
+    return { ok: false, error: safeFiles ? '所选文件没有可提交的变更' : '当前工作区没有可提交的变更' };
   }
-  const commitRes = await execText('git', ['commit', '-m', msg], { cwd: repoRoot, timeout: 15000 });
+  const commitArgs = safeFiles ? ['commit', '-m', msg, '--', ...safeFiles] : ['commit', '-m', msg];
+  const commitRes = await execText('git', commitArgs, { cwd: repoRoot, timeout: 15000 });
   const out = `${commitRes.stdout || ''}\n${commitRes.stderr || ''}`.trim();
   if (!commitRes.ok) {
     return { ok: false, error: out || commitRes.error || 'git commit 失败' };
@@ -377,6 +572,56 @@ async function gitCommitAll(cwd, message, files = null) {
     ok: true,
     hash: hashRes.ok ? hashRes.stdout.trim() : '',
     message: out || '提交成功'
+  };
+}
+
+async function getGitDiffSummaryForFiles(cwd, files) {
+  if (!cwd || !fs.existsSync(cwd)) return { ok: false, error: '工作区目录不存在' };
+  const topRes = await execText('git', ['rev-parse', '--show-toplevel'], { cwd, timeout: 4000 });
+  if (!topRes.ok || !topRes.stdout.trim()) return { ok: false, error: '当前目录不是 Git 仓库' };
+  const repoRoot = path.resolve(topRes.stdout.trim());
+  if (!Array.isArray(files) || files.length === 0) {
+    return { ok: false, error: '请至少选择一个要提交的文件' };
+  }
+  const safeFiles = normalizeRepoRelFiles(repoRoot, files);
+  if (safeFiles.length === 0) return { ok: false, error: '没有有效的文件路径' };
+
+  const [statusRes, cachedDiffRes, workDiffRes] = await Promise.all([
+    execText('git', ['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-uall', '--', ...safeFiles], { cwd: repoRoot, timeout: 5000 }),
+    execText('git', ['-c', 'core.quotePath=false', 'diff', '--cached', '--no-color', '-U2', '--', ...safeFiles], { cwd: repoRoot, timeout: 6000 }),
+    execText('git', ['-c', 'core.quotePath=false', 'diff', '--no-color', '-U2', '--', ...safeFiles], { cwd: repoRoot, timeout: 6000 })
+  ]);
+
+  const statusText = (statusRes.stdout || '').trim();
+  const cachedDiff = (cachedDiffRes.stdout || '').trim();
+  const workDiff = (workDiffRes.stdout || '').trim();
+  const untrackedPreviews = [];
+  for (const line of statusText.split(/\r?\n/)) {
+    if (!line.startsWith('?? ')) continue;
+    const rel = unquoteGitPath(line.slice(3));
+    const abs = path.join(repoRoot, rel);
+    try {
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        const snippet = fs.readFileSync(abs, 'utf8').slice(0, 1200);
+        untrackedPreviews.push(`--- /dev/null\n+++ b/${rel}\n${snippet}`);
+      }
+    } catch {}
+    if (untrackedPreviews.length >= 4) break;
+  }
+
+  if (!statusText && !cachedDiff && !workDiff) {
+    return { ok: false, error: '所选文件没有可提交的变更' };
+  }
+
+  const sections = [`文件状态:\n${statusText || safeFiles.join('\n')}`];
+  if (cachedDiff) sections.push(`已暂存 Diff:\n${cachedDiff.slice(0, 3800)}`);
+  if (workDiff) sections.push(`工作区 Diff:\n${workDiff.slice(0, 3800)}`);
+  if (untrackedPreviews.length > 0) sections.push(`新增未跟踪文件预览:\n${untrackedPreviews.join('\n\n').slice(0, 2400)}`);
+  return {
+    ok: true,
+    repoRoot,
+    files: safeFiles,
+    summary: sections.join('\n\n').slice(0, 9000)
   };
 }
 
@@ -417,27 +662,42 @@ async function gitDiscardFile(cwd, relPath) {
 
 async function getGitDiff(cwd, targetFile) {
   if (!cwd || !fs.existsSync(cwd)) return { ok: false, diff: '' };
+  const topRes = await execText('git', ['rev-parse', '--show-toplevel'], { cwd, timeout: 4000 });
+  const baseDir = topRes.ok && topRes.stdout.trim() ? path.resolve(topRes.stdout.trim()) : path.resolve(cwd);
   const args = ['-c', 'core.quotePath=false', 'diff', '--no-color', '-U3'];
   if (targetFile) args.push('--', targetFile);
-  let res = await execText('git', args, { cwd, timeout: 6000 });
+  let res = await execText('git', args, { cwd: baseDir, timeout: 6000 });
   if (res.ok && res.stdout.trim()) {
     return { ok: true, diff: res.stdout.slice(0, 60000), mode: 'unstaged' };
   }
   const stagedArgs = ['-c', 'core.quotePath=false', 'diff', '--cached', '--no-color', '-U3'];
   if (targetFile) stagedArgs.push('--', targetFile);
-  res = await execText('git', stagedArgs, { cwd, timeout: 6000 });
+  res = await execText('git', stagedArgs, { cwd: baseDir, timeout: 6000 });
   if (res.ok && res.stdout.trim()) {
     return { ok: true, diff: res.stdout.slice(0, 60000), mode: 'staged' };
   }
-  // If untracked file, return content preview formatted as + lines
+  // Only return full-file + preview if Git explicitly reports this target as untracked (??)
   if (targetFile) {
-    const abs = path.isAbsolute(targetFile) ? targetFile : path.join(cwd, targetFile);
-    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-      try {
-        const raw = fs.readFileSync(abs, 'utf8').slice(0, 30000);
-        const lines = raw.split(/\r?\n/).slice(0, 220).map((l) => `+${l}`).join('\n');
-        return { ok: true, diff: `--- /dev/null\n+++ b/${path.basename(abs)}\n@@ -0,0 +1 @@\n${lines}`, mode: 'untracked' };
-      } catch {}
+    const stRes = await execText(
+      'git',
+      ['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-uall', '--', targetFile],
+      { cwd: baseDir, timeout: 5000 }
+    );
+    const isUntracked = Boolean(
+      stRes.ok &&
+      stRes.stdout
+        .split(/\r?\n/)
+        .some((l) => l.startsWith('?? '))
+    );
+    if (isUntracked) {
+      const abs = path.isAbsolute(targetFile) ? targetFile : path.join(baseDir, targetFile);
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        try {
+          const raw = fs.readFileSync(abs, 'utf8').slice(0, 30000);
+          const lines = raw.split(/\r?\n/).slice(0, 220).map((l) => `+${l}`).join('\n');
+          return { ok: true, diff: `--- /dev/null\n+++ b/${path.basename(abs)}\n@@ -0,0 +1 @@\n${lines}`, mode: 'untracked' };
+        } catch {}
+      }
     }
   }
   return { ok: true, diff: '', mode: 'clean' };
@@ -2654,8 +2914,12 @@ module.exports = {
   getCliDiagnostics,
   listModels,
   discoverSkills,
+  discoverActiveRules,
+  getWorkspaceHierarchyDirs,
+  getWorkspaceRuleAndSkillPreviewRoots,
   getGitStatus,
   getGitDiff,
+  getGitDiffSummaryForFiles,
   gitPull,
   gitCommitAll,
   gitDiscardFile,
