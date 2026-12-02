@@ -1767,6 +1767,22 @@ function collectSwarmWorkerConvIds(brainDir, dirs) {
   return workerIds;
 }
 
+function getExistingConversationDbIds(brainDir) {
+  const convDir = path.join(path.dirname(path.resolve(brainDir)), 'conversations');
+  if (!fs.existsSync(convDir)) return null;
+  try {
+    const ids = new Set();
+    for (const file of fs.readdirSync(convDir)) {
+      if (/\.db$/i.test(file)) {
+        ids.add(file.slice(0, -3).toLowerCase());
+      }
+    }
+    return ids;
+  } catch {
+    return null;
+  }
+}
+
 function scanCliConversations(limit = 80, customBrainDir = '', opts = {}) {
   const brainDir = customBrainDir || getBrainDir();
   if (!fs.existsSync(brainDir)) return [];
@@ -1782,6 +1798,9 @@ function scanCliConversations(limit = 80, customBrainDir = '', opts = {}) {
   const excludeSet = rawExclude instanceof Set
     ? rawExclude
     : new Set(Array.isArray(rawExclude) ? rawExclude : []);
+  // agy conversations clean removes conversations/<id>.db but leaves brain/<id> logs behind.
+  // When sibling conversations/ exists, ignore orphan brain dirs without an active .db file.
+  const existingDbIds = getExistingConversationDbIds(brainDir);
 
   const dirs = [];
   for (const dirent of entries) {
@@ -1789,6 +1808,7 @@ function scanCliConversations(limit = 80, customBrainDir = '', opts = {}) {
     const id = dirent.name;
     if (!/^[0-9a-f-]{20,}$/i.test(id)) continue;
     if (excludeSet.has(id)) continue;
+    if (existingDbIds && !existingDbIds.has(id.toLowerCase())) continue;
     const transcriptPath = path.join(brainDir, id, '.system_generated', 'logs', 'transcript.jsonl');
     if (!fs.existsSync(transcriptPath)) continue;
     try {
@@ -2741,9 +2761,37 @@ function steerOrchestration({ conversationId, action = 'post', target = '', mess
   };
 }
 
-function isSlashCommandPrompt(prompt) {
+const CLI_LOCAL_SLASH_COMMANDS = new Set([
+  'agents',
+  'changelog',
+  'config',
+  'settings',
+  'credits',
+  'effort',
+  'help',
+  'hooks',
+  'model',
+  'permissions',
+  'plugin',
+  'plugins',
+  'skills',
+  'usage',
+  'quota'
+]);
+
+function extractSlashCommandName(prompt) {
   const trimmed = String(prompt || '').trimStart();
-  return /^\/[a-zA-Z][a-zA-Z0-9_-]*(?:\s|$)/.test(trimmed);
+  const m = trimmed.match(/^\/([a-zA-Z][a-zA-Z0-9_-]*)(?:\s|$)/);
+  return m ? m[1].toLowerCase() : '';
+}
+
+function isSlashCommandPrompt(prompt) {
+  return Boolean(extractSlashCommandName(prompt));
+}
+
+function isCliLocalSlashCommand(prompt) {
+  const name = extractSlashCommandName(prompt);
+  return Boolean(name && CLI_LOCAL_SLASH_COMMANDS.has(name));
 }
 
 class AgyRunner {
@@ -2768,9 +2816,15 @@ class AgyRunner {
 
     const bin = findAgyBinary(customAgyPath);
     const rawPrompt = String(prompt || '');
-    // CLI slash commands (/compact, /help, /plan, etc.) are only expanded by agy in text input mode;
-    // keep normal prompts on stream-json so regular chats stay 100% untouched.
-    const useTextInput = isSlashCommandPrompt(rawPrompt);
+    const slashCmd = extractSlashCommandName(rawPrompt);
+    // 1. CLI-local read-only commands (/help, /usage, /credits, /skills...) are unavailable under stream-json,
+    //    so they run in --input-format text mode.
+    // 2. System/agent slash commands (/compact, /plan, /goal, /swarm...) run on stream-json, but agy loads
+    //    experiment-gated system slash commands asynchronously after silent auth; waiting briefly after `init`
+    //    before writing stdin avoids the startup race that otherwise forwards `/compact` to the model as plain text.
+    // 3. Regular prompts write immediately on stream-json with zero extra delay.
+    const useTextInput = Boolean(slashCmd && CLI_LOCAL_SLASH_COMMANDS.has(slashCmd));
+    const deferStreamPromptAfterInit = Boolean(slashCmd && !useTextInput);
     const args = ['--input-format', useTextInput ? 'text' : 'stream-json', '--output-format', 'stream-json'];
 
     if (conversationId && !/^local-/i.test(String(conversationId))) {
@@ -2826,26 +2880,56 @@ class AgyRunner {
     let settled = false;
     child._wasCancelled = false;
 
+    let stdinSent = false;
+    let deferInitTimer = null;
+    let deferFallbackTimer = null;
+    const clearDeferTimers = () => {
+      if (deferInitTimer) {
+        clearTimeout(deferInitTimer);
+        deferInitTimer = null;
+      }
+      if (deferFallbackTimer) {
+        clearTimeout(deferFallbackTimer);
+        deferFallbackTimer = null;
+      }
+    };
+    const writeStreamJsonPrompt = () => {
+      if (stdinSent || settled || child._wasCancelled) return;
+      stdinSent = true;
+      clearDeferTimers();
+      try {
+        const payload = JSON.stringify({ event: 'user', message: { content: rawPrompt } });
+        child.stdin.write(`${payload}\n`);
+        child.stdin.end();
+      } catch (err) {
+        appendStderr(`Failed to write prompt to stdin: ${err.message}\n`);
+      }
+    };
+
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     const finishTurn = (result) => {
       if (settled) return;
       settled = true;
+      clearDeferTimers();
       this.activeProcesses.delete(runId);
       try { rl.close(); } catch {}
       callbacks.onDone(result);
     };
 
     child.stdin.on('error', () => {});
-    try {
-      if (useTextInput) {
+    if (useTextInput) {
+      stdinSent = true;
+      try {
         child.stdin.write(rawPrompt.trimStart(), 'utf8');
-      } else {
-        const payload = JSON.stringify({ event: 'user', message: { content: rawPrompt } });
-        child.stdin.write(`${payload}\n`);
+        child.stdin.end();
+      } catch (err) {
+        appendStderr(`Failed to write prompt to stdin: ${err.message}\n`);
       }
-      child.stdin.end();
-    } catch (err) {
-      appendStderr(`Failed to write prompt to stdin: ${err.message}\n`);
+    } else if (deferStreamPromptAfterInit) {
+      // Fallback in case a future CLI build waits for stdin before emitting `init`
+      deferFallbackTimer = setTimeout(writeStreamJsonPrompt, 12000);
+    } else {
+      writeStreamJsonPrompt();
     }
 
     rl.on('line', (line) => {
@@ -2853,6 +2937,13 @@ class AgyRunner {
       if (!trimmed) return;
       try {
         const evt = JSON.parse(trimmed);
+        if (evt.event === 'init' && deferStreamPromptAfterInit && !stdinSent && !deferInitTimer) {
+          if (deferFallbackTimer) {
+            clearTimeout(deferFallbackTimer);
+            deferFallbackTimer = null;
+          }
+          deferInitTimer = setTimeout(writeStreamJsonPrompt, 2800);
+        }
         if (evt.event === 'result') {
           gotResult = true;
         }
@@ -3123,6 +3214,8 @@ module.exports = {
   recomputeMsgUsage,
   sanitizeMsgForWire,
   applyStreamEventToMsg,
+  extractSlashCommandName,
   isSlashCommandPrompt,
+  isCliLocalSlashCommand,
   AgyRunner
 };
