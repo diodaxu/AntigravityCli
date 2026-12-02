@@ -65,7 +65,9 @@ if (!gotSingleInstanceLock) {
   app.quit();
 } else if (!allowMultiInstance) {
   app.on('second-instance', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
+    if (app.isReady()) {
+      showAndFocusMainWindow();
+    } else if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.show();
       mainWindow.focus();
@@ -257,6 +259,22 @@ function buildConversationList() {
   const merged = new Map();
   const hidden = storage.getHiddenCliIds();
   const sideCliIds = storage.getSideChatCliIds();
+  if (sideChatManager?.liveRuns) {
+    for (const ctx of sideChatManager.liveRuns.values()) {
+      const scid = ctx?.thread?.sideCliConvId;
+      if (scid) sideCliIds.add(scid);
+    }
+  }
+  const liveLocalToCli = new Map();
+  if (mobileBridge?.liveRuns) {
+    for (const ctx of mobileBridge.liveRuns.values()) {
+      const localId = ctx?.convId || ctx?.conv?.id;
+      const cliId = ctx?.conv?.conversationId;
+      if (localId && cliId && localId !== cliId) {
+        liveLocalToCli.set(localId, cliId);
+      }
+    }
+  }
   const settings = storage.getSettings();
 
   const cliConvs = scanCliConversations(80, '', { excludeIds: sideCliIds });
@@ -266,14 +284,15 @@ function buildConversationList() {
   }
 
   for (const [id, meta] of Object.entries(storage.getAllConversationMeta())) {
-    if (sideCliIds.has(id) || (meta.conversationId && sideCliIds.has(meta.conversationId))) continue;
-    const existing = merged.get(id) || (meta.conversationId ? merged.get(meta.conversationId) : null);
-    if (existing && meta.conversationId && meta.conversationId !== id) {
-      merged.delete(meta.conversationId);
+    const effectiveCliId = meta.conversationId || liveLocalToCli.get(id) || null;
+    if (sideCliIds.has(id) || (effectiveCliId && sideCliIds.has(effectiveCliId))) continue;
+    const existing = merged.get(id) || (effectiveCliId ? merged.get(effectiveCliId) : null);
+    if (existing && effectiveCliId && effectiveCliId !== id) {
+      merged.delete(effectiveCliId);
     }
     merged.set(id, {
       id,
-      conversationId: meta.conversationId || (existing ? existing.conversationId : null),
+      conversationId: effectiveCliId || (existing ? existing.conversationId : null),
       title: meta.title || (existing ? existing.title : '新对话'),
       source: meta.source || 'desktop',
       model: meta.model || (existing ? existing.model : settings.model),
@@ -516,6 +535,18 @@ function createWindow(startHidden = false) {
 
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+
+  if (!startHidden) {
+    // Win32 ignores nCmdShow on a process's first ShowWindow call if parent passed SW_HIDE in STARTUPINFO;
+    // confirming visibility on ready-to-show guarantees the window pops up regardless of how Electron was spawned.
+    const ensureVisible = () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      if (!mainWindow.isVisible()) mainWindow.show();
+      mainWindow.focus();
+    };
+    mainWindow.once('ready-to-show', ensureVisible);
+  }
 
   mainWindow.on('maximize', () => {
     mainWindow?.webContents.send('window:state', { maximized: true });
@@ -778,14 +809,12 @@ ipcMain.handle('cli:diagnostics', async (_e, cwd) => {
   return await getCliDiagnostics(settings.customAgyPath, cwd || settings.cwd);
 });
 
-ipcMain.handle('quota:get', async () => {
-  const settings = storage.getSettings();
-  const res = await fetchQuotaStatus(settings.customAgyPath);
-  if (res && res.ok) {
-    getAccountManager()
-      .recordActiveQuota(res)
-      .catch(() => {});
-  }
+ipcMain.handle('quota:get', async (_e, opts) => {
+  const forceKeyring = Boolean(opts && opts.force);
+  const res = await getAccountManager().refreshActiveQuota({
+    forceKeyring,
+    allowCliFallback: true
+  });
   return res;
 });
 
@@ -1260,7 +1289,7 @@ function getConversationFull(id) {
 
   const isLiveRun = Boolean(mobileBridge?._findLiveRun(id) || (hintConvId && mobileBridge?._findLiveRun(hintConvId)));
   const metaSig = meta
-    ? `${meta.title || ''}|${meta.pinned ? 1 : 0}|${meta.model || ''}|${meta.cwd || ''}|${meta.orchestrationMode ? 1 : 0}|${meta.updatedAt || 0}|${(meta.addDirs || []).join(',')}`
+    ? `${meta.conversationId || ''}|${meta.title || ''}|${meta.pinned ? 1 : 0}|${meta.model || ''}|${meta.cwd || ''}|${meta.orchestrationMode ? 1 : 0}|${meta.updatedAt || 0}|${(meta.addDirs || []).join(',')}`
     : '';
   const cacheKeySig = `${savedStat?.mtimeMs || 0}:${savedStat?.size || 0}|${tpStat?.mtimeMs || 0}:${tpStat?.size || 0}|${metaSig}|${isLiveRun ? 1 : 0}`;
 
@@ -1348,7 +1377,7 @@ function getConversationFull(id) {
       const nextSavedStat = typeof storage.getConversationFileStat === 'function' ? storage.getConversationFileStat(id) : savedStat;
       const nextMeta = storage.getConversationMeta(id) || meta;
       const nextMetaSig = nextMeta
-        ? `${nextMeta.title || ''}|${nextMeta.pinned ? 1 : 0}|${nextMeta.model || ''}|${nextMeta.cwd || ''}|${nextMeta.orchestrationMode ? 1 : 0}|${nextMeta.updatedAt || 0}|${(nextMeta.addDirs || []).join(',')}`
+        ? `${nextMeta.conversationId || ''}|${nextMeta.title || ''}|${nextMeta.pinned ? 1 : 0}|${nextMeta.model || ''}|${nextMeta.cwd || ''}|${nextMeta.orchestrationMode ? 1 : 0}|${nextMeta.updatedAt || 0}|${(nextMeta.addDirs || []).join(',')}`
         : metaSig;
       const nextSig = `${nextSavedStat?.mtimeMs || 0}:${nextSavedStat?.size || 0}|${tpStat?.mtimeMs || 0}:${tpStat?.size || 0}|${nextMetaSig}|${isLiveRun ? 1 : 0}`;
       setConvFullCache(id, { sig: nextSig, conv: recovered });
@@ -1544,6 +1573,7 @@ ipcMain.handle('chat:send', (_e, payload) => {
       };
     }
   }
+  let boundCliConvId = conversationId || '';
   return runner.runTurn(
     {
       runId,
@@ -1560,6 +1590,16 @@ ipcMain.handle('chat:send', (_e, payload) => {
     },
     {
       onEvent: (evt) => {
+        const cliId = evt?.conversation_id || evt?.step_update?.conversation_id || evt?.result?.conversation_id || '';
+        if (convId && cliId && cliId !== boundCliConvId && /^[0-9a-f-]{20,}$/i.test(cliId)) {
+          boundCliConvId = cliId;
+          try {
+            if (storage.getConversationMeta(convId) && !mobileBridge?.deletedConvIds?.has(convId)) {
+              storage.updateConversationMeta(convId, { conversationId: cliId });
+              invalidateConvFullCache(convId);
+            }
+          } catch {}
+        }
         mainWindow?.webContents.send('chat:event', { runId, type: 'agy', event: evt });
         mobileBridge?.mirrorDesktopEvent(runId, 'agy', { event: evt });
       },

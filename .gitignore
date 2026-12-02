@@ -20,6 +20,7 @@ bin/cloudflared*
 *.key
 .env
 .env.*
+oauth-clients.json
 
 # Runtime State & Logs
 state.json

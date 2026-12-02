@@ -9,6 +9,333 @@ const DEFAULT_KEYRING_USER = 'antigravity';
 const EXPIRED_SENTINEL_ACCESS = 'pending_refresh';
 const EXPIRED_SENTINEL_EXPIRY = '2000-01-01T00:00:00Z';
 
+// Direct Google OAuth & Antigravity Cloud Code endpoints (same upstream path as agy CLI / Antigravity-Manager)
+const GOOGLE_OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const TOKEN_REFRESH_SKEW_MS = 10 * 60 * 1000; // Refresh access_token when <10m remaining
+const DIRECT_HTTP_TIMEOUT_MS = 15_000;
+const OAUTH_USER_AGENT = 'vscode/1.X.X (Antigravity/4.3.0)';
+const ANTIGRAVITY_EGRESS_USER_AGENT =
+  'antigravity/hub/2.33.0 (aidev_client; os_type=windows; arch=amd64; cl=1023160026)';
+
+// OAuth client credentials are NEVER hardcoded in source; load from local private config
+// (~/.antigravity-desktop/oauth-clients.json) or environment variables (ANTIGRAVITY_OAUTH_CLIENTS).
+const OAUTH_CLIENTS_ENV_KEY = 'ANTIGRAVITY_OAUTH_CLIENTS';
+const OAUTH_CLIENT_ID_ENV_KEY = 'ANTIGRAVITY_OAUTH_CLIENT_ID';
+const OAUTH_CLIENT_SECRET_ENV_KEY = 'ANTIGRAVITY_OAUTH_CLIENT_SECRET';
+
+function normalizeOAuthClientEntry(entry, fallbackKey = 'consumer') {
+  if (!entry || typeof entry !== 'object') return null;
+  const clientId = String(entry.clientId || entry.client_id || '').trim();
+  const clientSecret = String(entry.clientSecret || entry.client_secret || '').trim();
+  if (!clientId || !clientSecret) return null;
+  const key = String(entry.key || entry.name || fallbackKey || 'consumer').trim().toLowerCase() || 'consumer';
+  return { key, clientId, clientSecret };
+}
+
+function parseOAuthClientsInput(raw) {
+  const list = [];
+  const push = (item, fallbackKey) => {
+    const norm = normalizeOAuthClientEntry(item, fallbackKey);
+    if (!norm) return;
+    if (!list.some((x) => x.key === norm.key && x.clientId === norm.clientId)) {
+      list.push(norm);
+    }
+  };
+
+  if (Array.isArray(raw)) {
+    raw.forEach((item, idx) => push(item, idx === 0 ? 'consumer' : `client_${idx}`));
+    return list;
+  }
+  if (raw && typeof raw === 'object') {
+    if (Array.isArray(raw.clients)) {
+      raw.clients.forEach((item, idx) => push(item, idx === 0 ? 'consumer' : `client_${idx}`));
+    } else {
+      push(raw, 'consumer');
+    }
+    return list;
+  }
+
+  const text = String(raw || '').trim();
+  if (!text) return list;
+  if (text.startsWith('{') || text.startsWith('[')) {
+    try {
+      return parseOAuthClientsInput(JSON.parse(text));
+    } catch {}
+  }
+
+  // Pipe-delimited format: key|client_id|client_secret;key2|client_id2|client_secret2
+  for (const part of text.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const cols = trimmed.split('|').map((s) => s.trim());
+    if (cols.length >= 3) {
+      push({ key: cols[0], clientId: cols[1], clientSecret: cols[2] }, cols[0]);
+    } else if (cols.length === 2) {
+      push({ key: 'consumer', clientId: cols[0], clientSecret: cols[1] }, 'consumer');
+    }
+  }
+  return list;
+}
+
+function loadConfiguredOAuthClients({ explicitClients = null, oauthClientsFile = '', env = process.env } = {}) {
+  const merged = [];
+  const seen = new Set();
+  const addList = (items) => {
+    for (const item of parseOAuthClientsInput(items)) {
+      const sig = `${item.key}:${item.clientId}`;
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      merged.push(item);
+    }
+  };
+
+  if (explicitClients) {
+    addList(explicitClients);
+  }
+  if (env && env[OAUTH_CLIENTS_ENV_KEY]) {
+    addList(env[OAUTH_CLIENTS_ENV_KEY]);
+  }
+  if (env && env[OAUTH_CLIENT_ID_ENV_KEY] && env[OAUTH_CLIENT_SECRET_ENV_KEY]) {
+    addList([
+      {
+        key: 'consumer',
+        clientId: env[OAUTH_CLIENT_ID_ENV_KEY],
+        clientSecret: env[OAUTH_CLIENT_SECRET_ENV_KEY]
+      }
+    ]);
+  }
+  if (oauthClientsFile) {
+    try {
+      if (fs.existsSync(oauthClientsFile)) {
+        const raw = fs.readFileSync(oauthClientsFile, 'utf8');
+        addList(raw);
+      }
+    } catch {}
+  }
+  return merged;
+}
+
+// Quota summary must use inference-aligned hosts (Daily -> Sandbox); never Prod (Prod diverges on Gemini quota)
+const QUOTA_SUMMARY_ENDPOINTS = [
+  'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
+  'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary'
+];
+
+// Subscription tier & project_id control plane (Daily -> Sandbox -> Prod)
+const LOAD_CODE_ASSIST_ENDPOINTS = [
+  'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist',
+  'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist',
+  'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist'
+];
+
+function extractEndpointHost(url) {
+  try {
+    return new URL(url).host.toLowerCase();
+  } catch {
+    return String(url || '').toLowerCase();
+  }
+}
+
+class EndpointHealthTracker {
+  constructor(cooldownMs = 60_000, sandboxCooldownMs = 300_000) {
+    this.cooldownMs = cooldownMs;
+    this.sandboxCooldownMs = sandboxCooldownMs;
+    this.failures = new Map();
+  }
+
+  _isSandbox(host) {
+    return host.includes('.sandbox.');
+  }
+
+  markFailure(url) {
+    const host = extractEndpointHost(url);
+    if (host) this.failures.set(host, Date.now());
+  }
+
+  markSuccess(url) {
+    const host = extractEndpointHost(url);
+    if (host) this.failures.delete(host);
+  }
+
+  isHealthy(url) {
+    const host = extractEndpointHost(url);
+    const failedAt = this.failures.get(host);
+    if (!failedAt) return true;
+    const cd = this._isSandbox(host) ? this.sandboxCooldownMs : this.cooldownMs;
+    if (Date.now() - failedAt >= cd) {
+      this.failures.delete(host);
+      return true;
+    }
+    return false;
+  }
+
+  // Never promote sandbox endpoints ahead of non-sandbox primary endpoints
+  getOrderedEndpoints(endpoints) {
+    const healthyPrimary = [];
+    const coolingPrimary = [];
+    const healthySandbox = [];
+    const coolingSandbox = [];
+    for (const ep of endpoints) {
+      const host = extractEndpointHost(ep);
+      const isSb = this._isSandbox(host);
+      const ok = this.isHealthy(ep);
+      if (!isSb) {
+        if (ok) healthyPrimary.push(ep);
+        else coolingPrimary.push(ep);
+      } else {
+        if (ok) healthySandbox.push(ep);
+        else coolingSandbox.push(ep);
+      }
+    }
+    return [...healthyPrimary, ...coolingPrimary, ...healthySandbox, ...coolingSandbox];
+  }
+}
+
+function normalizeSubscriptionTier(rawTier) {
+  const raw = String(rawTier || '').trim();
+  const lower = raw.toLowerCase();
+  if (!lower) return '';
+  if (lower.includes('ultra') || lower.includes('helium')) return 'ULTRA';
+  if (lower.includes('free') || lower.includes('starter')) return 'FREE';
+  if (lower.includes('pro') || lower.includes('premium') || lower.includes('advanced')) return 'PRO';
+  if (
+    lower.includes('enterprise') ||
+    lower.includes('standard') ||
+    lower.includes('business') ||
+    lower.startsWith('gcp_') ||
+    lower.includes('vertex')
+  ) {
+    return 'ENTERPRISE';
+  }
+  return '';
+}
+
+function normalizeQuotaWindow(rawWindow, bucketId = '') {
+  const w = String(rawWindow || '').trim().toLowerCase();
+  const id = String(bucketId || '').trim().toLowerCase();
+  if (/5h|five.?hour|hour/.test(w)) return '5h';
+  if (/week|7d/.test(w)) return 'weekly';
+  if (w) return w;
+  if (/5h|five.?hour|hour/.test(id)) return '5h';
+  if (/week|7d/.test(id)) return 'weekly';
+  return '';
+}
+
+function normalizeQuotaSummaryPayload(data, { existingQuota = null, subscriptionTier = '', rawTier = '' } = {}) {
+  const rawGroups = Array.isArray(data?.groups) ? data.groups : [];
+  const groups = [];
+  for (const g of rawGroups) {
+    if (!g || typeof g !== 'object') continue;
+    const name = String(g.displayName || g.name || '').trim() || '模型';
+    const description = String(g.description || '').trim();
+    const rawBuckets = Array.isArray(g.buckets) ? g.buckets : [];
+    const buckets = [];
+    for (const b of rawBuckets) {
+      if (!b || typeof b !== 'object') continue;
+      const id = String(b.bucketId || b.id || '').trim();
+      const win = normalizeQuotaWindow(b.window, id);
+      const resetTime = String(b.resetTime || b.reset_time || '').trim();
+      const rawFrac = b.remainingFraction !== undefined ? b.remainingFraction : b.remaining_fraction;
+      let frac = null;
+      if (typeof rawFrac === 'number' && Number.isFinite(rawFrac)) {
+        frac = Math.max(0, Math.min(1, rawFrac));
+      } else if (resetTime && !resetTime.startsWith('1970-')) {
+        // Proto3 JSON omits 0-value floats: missing remainingFraction with active resetTime means 0% exhausted
+        frac = 0;
+      }
+      if (frac === null) continue;
+      buckets.push({
+        id,
+        name: String(b.displayName || b.name || (win === '5h' ? 'Five Hour Limit Remaining' : win === 'weekly' ? 'Weekly Limit Remaining' : id)).trim(),
+        description: String(b.description || '').trim(),
+        window: win,
+        remaining_fraction: frac,
+        reset_time: resetTime
+      });
+    }
+    if (buckets.length > 0) {
+      groups.push({ name, description, buckets });
+    }
+  }
+
+  const tier = subscriptionTier || existingQuota?.subscriptionTier || '';
+  const rTier = rawTier || existingQuota?.rawTier || '';
+  return {
+    ok: groups.length > 0,
+    fetchedAt: Date.now(),
+    source: 'direct-http',
+    description: String(data?.description || existingQuota?.description || '').trim(),
+    groups,
+    credits: existingQuota?.credits || null,
+    subscriptionTier: tier,
+    rawTier: rTier,
+    error: groups.length > 0 ? '' : '未返回有效的配额分组数据'
+  };
+}
+
+function decodeJwtPayload(jwtToken) {
+  try {
+    const parts = String(jwtToken || '').split('.');
+    if (parts.length < 2) return null;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const json = Buffer.from(b64 + pad, 'base64').toString('utf8');
+    const obj = JSON.parse(json);
+    return obj && typeof obj === 'object' ? obj : null;
+  } catch {
+    return null;
+  }
+}
+
+function sleepCancelable(ms, signal = null) {
+  if (!ms || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function createLinkedSignal(parentSignal, timeoutMs) {
+  if (typeof AbortController !== 'function') {
+    return { signal: undefined, cleanup: () => {} };
+  }
+  const ctrl = new AbortController();
+  const onParentAbort = () => ctrl.abort(parentSignal.reason || new Error('Aborted'));
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      ctrl.abort(parentSignal.reason || new Error('Aborted'));
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  const timer = timeoutMs > 0 ? setTimeout(() => ctrl.abort(new Error('Request timeout')), timeoutMs) : null;
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      if (timer) clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  };
+}
+
+function isValidationRequiredText(text) {
+  const lower = String(text || '').toLowerCase();
+  return (
+    lower.includes('validation_required') ||
+    lower.includes('validation_url') ||
+    lower.includes('verify your account') ||
+    lower.includes('further action is required')
+  );
+}
+
 function sha256Hex(str) {
   return crypto.createHash('sha256').update(String(str || ''), 'utf8').digest('hex');
 }
@@ -607,6 +934,10 @@ class AccountManager {
   constructor(options = {}) {
     this.dataDir = options.dataDir ? path.resolve(options.dataDir) : path.join(os.homedir(), '.antigravity-desktop');
     this.accountsFile = path.join(this.dataDir, 'accounts.json');
+    this.oauthClientsFile = options.oauthClientsFile
+      ? path.resolve(options.oauthClientsFile)
+      : path.join(this.dataDir, 'oauth-clients.json');
+    this._explicitOAuthClients = Array.isArray(options.oauthClients) ? options.oauthClients : null;
     this.cliCacheDir = options.cliCacheDir
       ? path.resolve(options.cliCacheDir)
       : path.join(os.homedir(), '.gemini', 'antigravity-cli', 'cache');
@@ -620,6 +951,11 @@ class AccountManager {
     this._swappingDepth = 0;
     this._swapReason = '';
     this._cancelRefreshAllRequested = false;
+    this._refreshAllRunning = false;
+    this._refreshAllAbortController = null;
+    this._endpointHealth = new EndpointHealthTracker();
+    this._lastActiveCred = null;
+    this._lastActiveCredAt = 0;
     this._accounts = this._loadVault();
   }
 
@@ -652,8 +988,11 @@ class AccountManager {
   }
 
   cancelRefreshAllQuotas() {
-    if (this._swappingDepth > 0 && this._swapReason === 'refresh-all-quotas') {
+    if (this._refreshAllRunning || (this._swappingDepth > 0 && this._swapReason === 'refresh-all-quotas')) {
       this._cancelRefreshAllRequested = true;
+      try {
+        this._refreshAllAbortController?.abort(new Error('Cancelled by user'));
+      } catch {}
       return { ok: true, cancelling: true };
     }
     return { ok: true, cancelling: false };
@@ -709,6 +1048,9 @@ class AccountManager {
             name: String(a.name || '').trim(),
             picture: String(a.picture || '').trim(),
             authMethod: String(a.authMethod || 'consumer').trim() || 'consumer',
+            oauthClientKey: String(a.oauthClientKey || '').trim(),
+            subscriptionTier: String(a.subscriptionTier || a.quota?.subscriptionTier || '').trim(),
+            rawTier: String(a.rawTier || a.quota?.rawTier || '').trim(),
             rtHash: String(a.rtHash || (rt ? sha256Hex(rt) : '')),
             rtPreview: String(a.rtPreview || (rt ? maskRefreshToken(rt) : '')),
             refreshToken: rt,
@@ -743,6 +1085,9 @@ class AccountManager {
         name: a.name || '',
         picture: a.picture || '',
         authMethod: a.authMethod || 'consumer',
+        oauthClientKey: a.oauthClientKey || '',
+        subscriptionTier: a.subscriptionTier || a.quota?.subscriptionTier || '',
+        rawTier: a.rawTier || a.quota?.rawTier || '',
         rtHash: a.rtHash || (a.refreshToken ? sha256Hex(a.refreshToken) : ''),
         rtPreview: a.rtPreview || (a.refreshToken ? maskRefreshToken(a.refreshToken) : ''),
         refreshToken: this._encryptSecret(a.refreshToken),
@@ -802,6 +1147,440 @@ class AccountManager {
         fs.unlinkSync(onboardingFile);
       }
     } catch {}
+  }
+
+  _getCandidateOAuthClients(preferredKey = '') {
+    const configured = loadConfiguredOAuthClients({
+      explicitClients: this._explicitOAuthClients,
+      oauthClientsFile: this.oauthClientsFile
+    });
+    if (configured.length === 0) return [];
+
+    const key = String(preferredKey || '').trim().toLowerCase();
+    const ordered = [];
+    const pushMatch = (pred) => {
+      for (const c of configured) {
+        if (pred(c) && !ordered.includes(c)) ordered.push(c);
+      }
+    };
+    if (key === 'enterprise' || key === 'gcp' || key.includes('vertex')) {
+      pushMatch((c) => c.key === 'enterprise' || c.key.includes('gcp') || c.key.includes('vertex'));
+      pushMatch((c) => c.key === 'consumer' || c.key.includes('personal'));
+    } else if (key) {
+      pushMatch((c) => c.key === key);
+      pushMatch((c) => c.key === 'consumer' || c.key.includes('personal'));
+      pushMatch((c) => c.key === 'enterprise' || c.key.includes('gcp') || c.key.includes('vertex'));
+    } else {
+      pushMatch((c) => c.key === 'consumer' || c.key.includes('personal'));
+      pushMatch((c) => c.key === 'enterprise' || c.key.includes('gcp') || c.key.includes('vertex'));
+    }
+    pushMatch(() => true);
+    return ordered;
+  }
+
+  async _refreshAccessTokenOnce(refreshToken, clientCfg, signal = null) {
+    if (!this.fetchImpl) {
+      return { ok: false, status: 0, isNetworkError: true, error: '当前运行环境不支持 fetch' };
+    }
+    const { signal: reqSignal, cleanup } = createLinkedSignal(signal, DIRECT_HTTP_TIMEOUT_MS);
+    try {
+      const body = new URLSearchParams({
+        client_id: clientCfg.clientId,
+        client_secret: clientCfg.clientSecret,
+        refresh_token: refreshToken,
+        grant_type: 'refresh_token'
+      }).toString();
+
+      const resp = await this.fetchImpl(GOOGLE_OAUTH_TOKEN_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'User-Agent': OAUTH_USER_AGENT
+        },
+        body,
+        signal: reqSignal
+      });
+
+      const status = Number(resp?.status || 0);
+      const rawText = await resp.text().catch(() => '');
+      if (resp?.ok) {
+        let data = null;
+        try {
+          data = JSON.parse(rawText);
+        } catch {}
+        const accessToken = String(data?.access_token || '').trim();
+        if (!accessToken) {
+          return { ok: false, status, isNetworkError: false, error: 'OAuth 响应缺少 access_token' };
+        }
+        const expiresIn = Math.max(60, Number(data?.expires_in || 3599) || 3599);
+        const expiry = new Date(Date.now() + expiresIn * 1000).toISOString();
+        return {
+          ok: true,
+          status,
+          accessToken,
+          expiresIn,
+          expiry,
+          idToken: String(data?.id_token || '').trim(),
+          oauthClientKey: clientCfg.key
+        };
+      }
+
+      const lower = rawText.toLowerCase();
+      return {
+        ok: false,
+        status,
+        isNetworkError: false,
+        isInvalidGrant: lower.includes('invalid_grant'),
+        isClientMismatch:
+          status === 400 ||
+          status === 401 ||
+          status === 403 ||
+          lower.includes('unauthorized_client') ||
+          lower.includes('invalid_client'),
+        error: rawText.trim() || `HTTP ${status}`
+      };
+    } catch (err) {
+      const aborted = Boolean(signal?.aborted);
+      return {
+        ok: false,
+        status: 0,
+        aborted,
+        isNetworkError: !aborted,
+        error: err?.message || String(err)
+      };
+    } finally {
+      cleanup();
+    }
+  }
+
+  async refreshAccessTokenDirect(refreshToken, { preferredClientKey = '', signal = null } = {}) {
+    const rt = String(refreshToken || '').trim();
+    if (!rt) {
+      return { ok: false, authFatal: true, error: '缺少有效的 Refresh Token' };
+    }
+    const candidates = this._getCandidateOAuthClients(preferredClientKey);
+    if (candidates.length === 0) {
+      return {
+        ok: false,
+        authFatal: false,
+        missingOAuthClient: true,
+        error: `未配置本机 OAuth 客户端（请在 ${this.oauthClientsFile} 或环境变量 ${OAUTH_CLIENTS_ENV_KEY} 中配置）`
+      };
+    }
+    const errors = [];
+    let sawInvalidGrant = false;
+
+    for (const clientCfg of candidates) {
+      if (signal?.aborted) {
+        return { ok: false, aborted: true, error: '已取消' };
+      }
+
+      let res = null;
+      // Confirm transient invalid_grant once after 500ms backoff before failing/falling back
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+          await sleepCancelable(500, signal);
+          if (signal?.aborted) return { ok: false, aborted: true, error: '已取消' };
+        }
+        res = await this._refreshAccessTokenOnce(rt, clientCfg, signal);
+        if (res.ok || res.aborted) return res;
+        if (res.isInvalidGrant && attempt === 0) continue;
+        break;
+      }
+
+      if (res.isInvalidGrant) sawInvalidGrant = true;
+      errors.push(`[${clientCfg.key}] ${res.error}`);
+      if (res.isNetworkError) {
+        return { ok: false, isNetworkError: true, authFatal: false, error: res.error };
+      }
+      if (!res.isClientMismatch) {
+        return {
+          ok: false,
+          authFatal: Boolean(res.isInvalidGrant || res.status === 401 || res.status === 403),
+          isInvalidGrant: Boolean(res.isInvalidGrant),
+          status: res.status,
+          error: res.error
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      authFatal: sawInvalidGrant,
+      isInvalidGrant: sawInvalidGrant,
+      error: errors.join(' | ') || 'Refresh Token 刷新失败'
+    };
+  }
+
+  async _ensureFreshAccessTokenDirect(acc, { force = false, signal = null } = {}) {
+    if (!force && isAccessTokenFresh(acc.accessToken, acc.tokenExpiry, TOKEN_REFRESH_SKEW_MS)) {
+      return { ok: true, accessToken: acc.accessToken, refreshed: false };
+    }
+    if (!acc.refreshToken) {
+      if (!force && isAccessTokenFresh(acc.accessToken, acc.tokenExpiry, 15_000)) {
+        return { ok: true, accessToken: acc.accessToken, refreshed: false };
+      }
+      return { ok: false, authFatal: true, error: '该账号缺少 Refresh Token' };
+    }
+
+    const res = await this.refreshAccessTokenDirect(acc.refreshToken, {
+      preferredClientKey: acc.oauthClientKey || acc.authMethod,
+      signal
+    });
+    if (!res.ok) return res;
+
+    acc.accessToken = res.accessToken;
+    acc.tokenExpiry = res.expiry;
+    acc.expiresIn = res.expiresIn;
+    if (res.oauthClientKey) acc.oauthClientKey = res.oauthClientKey;
+    if (res.idToken) {
+      const jwt = decodeJwtPayload(res.idToken);
+      if (jwt) {
+        const jwtEmail = normalizeEmail(jwt.email || '');
+        if (jwtEmail && !acc.email) acc.email = jwtEmail;
+        if (jwt.name && !acc.name) acc.name = String(jwt.name).trim().slice(0, 80);
+        if (jwt.picture && !acc.picture) acc.picture = String(jwt.picture).trim();
+      }
+    }
+    return { ok: true, accessToken: res.accessToken, refreshed: true };
+  }
+
+  async _fetchQuotaSummaryDirect(accessToken, { projectId = '', signal = null } = {}) {
+    if (!this.fetchImpl) {
+      return { ok: false, isNetworkError: true, error: '当前运行环境不支持 fetch' };
+    }
+    const endpoints = this._endpointHealth.getOrderedEndpoints(QUOTA_SUMMARY_ENDPOINTS);
+    const payload = projectId ? JSON.stringify({ project: projectId }) : '{}';
+    let lastErr = null;
+
+    for (let i = 0; i < endpoints.length; i++) {
+      if (signal?.aborted) return { ok: false, aborted: true, error: '已取消' };
+      const epUrl = endpoints[i];
+      const hasNext = i + 1 < endpoints.length;
+      const { signal: reqSignal, cleanup } = createLinkedSignal(signal, DIRECT_HTTP_TIMEOUT_MS);
+
+      try {
+        const resp = await this.fetchImpl(epUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+            'User-Agent': ANTIGRAVITY_EGRESS_USER_AGENT
+          },
+          body: payload,
+          signal: reqSignal
+        });
+        const status = Number(resp?.status || 0);
+        const text = await resp.text().catch(() => '');
+
+        if (resp?.ok) {
+          this._endpointHealth.markSuccess(epUrl);
+          try {
+            const data = JSON.parse(text);
+            return { ok: true, status, data };
+          } catch (parseErr) {
+            lastErr = { ok: false, status, isNetworkError: false, error: `解析配额响应失败: ${parseErr.message}` };
+            continue;
+          }
+        }
+
+        if (status === 401) {
+          return { ok: false, status: 401, error: text.trim() || '401 Unauthorized' };
+        }
+        if (status === 403) {
+          return {
+            ok: false,
+            status: 403,
+            authFatal: true,
+            isValidationRequired: isValidationRequiredText(text),
+            error: text.trim() || '403 Forbidden'
+          };
+        }
+
+        if (status === 429 || status >= 500) {
+          this._endpointHealth.markFailure(epUrl);
+          lastErr = { ok: false, status, isNetworkError: false, error: `HTTP ${status}: ${text.slice(0, 180)}` };
+          if (hasNext) {
+            await sleepCancelable(300, signal);
+            continue;
+          }
+          return lastErr;
+        }
+
+        return { ok: false, status, isNetworkError: false, error: `HTTP ${status}: ${text.slice(0, 180)}` };
+      } catch (err) {
+        if (signal?.aborted) return { ok: false, aborted: true, error: '已取消' };
+        this._endpointHealth.markFailure(epUrl);
+        lastErr = { ok: false, status: 0, isNetworkError: true, error: err?.message || String(err) };
+        if (hasNext) continue;
+        return lastErr;
+      } finally {
+        cleanup();
+      }
+    }
+
+    return lastErr || { ok: false, isNetworkError: true, error: '所有配额端点均请求失败' };
+  }
+
+  async _fetchCodeAssistDirect(accessToken, { signal = null } = {}) {
+    if (!this.fetchImpl) return null;
+    const endpoints = this._endpointHealth.getOrderedEndpoints(LOAD_CODE_ASSIST_ENDPOINTS);
+    const body = JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY' } });
+
+    for (const epUrl of endpoints) {
+      if (signal?.aborted) return null;
+      const { signal: reqSignal, cleanup } = createLinkedSignal(signal, DIRECT_HTTP_TIMEOUT_MS);
+      try {
+        const resp = await this.fetchImpl(epUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+            'User-Agent': ANTIGRAVITY_EGRESS_USER_AGENT
+          },
+          body,
+          signal: reqSignal
+        });
+        const status = Number(resp?.status || 0);
+        if (resp?.ok) {
+          this._endpointHealth.markSuccess(epUrl);
+          const data = await resp.json().catch(() => null);
+          if (!data || typeof data !== 'object') return null;
+
+          const projectId = String(data.cloudaicompanionProject || '').trim();
+          const paidTier = data.paidTier && typeof data.paidTier === 'object' ? data.paidTier : null;
+          const currentTier = data.currentTier && typeof data.currentTier === 'object' ? data.currentTier : null;
+          const allowedTiers = Array.isArray(data.allowedTiers) ? data.allowedTiers : [];
+          const defaultAllowed = allowedTiers.find((t) => t && (t.id === 'free-tier' || t.isDefault === true)) || null;
+
+          const rawTier = String(
+            paidTier?.id ||
+              paidTier?.name ||
+              currentTier?.id ||
+              currentTier?.name ||
+              defaultAllowed?.id ||
+              defaultAllowed?.name ||
+              'free-tier'
+          ).trim();
+          const subscriptionTier = normalizeSubscriptionTier(rawTier) || 'FREE';
+
+          return { projectId, subscriptionTier, rawTier };
+        }
+        if (status === 401 || status === 403) return null;
+        if (status === 429 || status >= 500) {
+          this._endpointHealth.markFailure(epUrl);
+        }
+      } catch {
+        if (signal?.aborted) return null;
+        this._endpointHealth.markFailure(epUrl);
+      } finally {
+        cleanup();
+      }
+    }
+    return null;
+  }
+
+  async _fetchAccountQuotaDirect(acc, { signal = null, existingQuota = null } = {}) {
+    if (!this.fetchImpl) {
+      return { ok: false, isNetworkError: true, authFatal: false, error: '当前运行环境不支持直连 HTTP' };
+    }
+
+    let tokenRes = await this._ensureFreshAccessTokenDirect(acc, { force: false, signal });
+    if (!tokenRes.ok) {
+      return {
+        ok: false,
+        aborted: Boolean(tokenRes.aborted),
+        authFatal: Boolean(tokenRes.authFatal),
+        isNetworkError: Boolean(tokenRes.isNetworkError),
+        error: tokenRes.error
+      };
+    }
+
+    const runQuery = async (accessToken) => {
+      const needUserInfo = !acc.email || !acc.name || !acc.picture;
+      const [summaryRes, assistInfo, userInfo] = await Promise.all([
+        this._fetchQuotaSummaryDirect(accessToken, { projectId: acc.defaultProjectId, signal }),
+        this._fetchCodeAssistDirect(accessToken, { signal }),
+        needUserInfo ? this.fetchGoogleUserInfo(accessToken) : Promise.resolve(null)
+      ]);
+      return { summaryRes, assistInfo, userInfo };
+    };
+
+    let { summaryRes, assistInfo, userInfo } = await runQuery(tokenRes.accessToken);
+
+    // Retry once on 401 by forcing a fresh access_token from refresh_token
+    if (!summaryRes.ok && summaryRes.status === 401 && !tokenRes.refreshed && acc.refreshToken && !signal?.aborted) {
+      tokenRes = await this._ensureFreshAccessTokenDirect(acc, { force: true, signal });
+      if (!tokenRes.ok) {
+        return {
+          ok: false,
+          aborted: Boolean(tokenRes.aborted),
+          authFatal: Boolean(tokenRes.authFatal),
+          isNetworkError: Boolean(tokenRes.isNetworkError),
+          error: tokenRes.error
+        };
+      }
+      ({ summaryRes, assistInfo, userInfo } = await runQuery(tokenRes.accessToken));
+    }
+
+    if (userInfo) {
+      if (userInfo.email && !acc.email) acc.email = userInfo.email;
+      if (userInfo.name && !acc.name) acc.name = userInfo.name;
+      if (userInfo.picture && !acc.picture) acc.picture = userInfo.picture;
+    }
+
+    if (assistInfo) {
+      if (assistInfo.projectId) acc.defaultProjectId = assistInfo.projectId;
+      if (assistInfo.subscriptionTier) acc.subscriptionTier = assistInfo.subscriptionTier;
+      if (assistInfo.rawTier) acc.rawTier = assistInfo.rawTier;
+    }
+
+    if (!summaryRes.ok) {
+      return {
+        ok: false,
+        aborted: Boolean(summaryRes.aborted),
+        status: summaryRes.status || 0,
+        authFatal: Boolean(summaryRes.authFatal || summaryRes.status === 401 || summaryRes.status === 403),
+        isValidationRequired: Boolean(summaryRes.isValidationRequired),
+        isNetworkError: Boolean(summaryRes.isNetworkError),
+        error: summaryRes.error || '直连获取配额失败'
+      };
+    }
+
+    const normalized = normalizeQuotaSummaryPayload(summaryRes.data, {
+      existingQuota: existingQuota || acc.quota,
+      subscriptionTier: assistInfo?.subscriptionTier || acc.subscriptionTier || '',
+      rawTier: assistInfo?.rawTier || acc.rawTier || ''
+    });
+
+    if (!normalized.ok) {
+      return {
+        ok: false,
+        authFatal: false,
+        isNetworkError: false,
+        error: normalized.error || '配额接口未返回有效分组'
+      };
+    }
+
+    return { ok: true, quota: normalized, error: '' };
+  }
+
+  _buildStateSnapshot(activeCred = null, keyringError = '') {
+    const matched = this._findAccountByCred(activeCred);
+    const sorted = this._accounts.slice().sort((a, b) => {
+      const aAct = matched && a.id === matched.id ? 1 : 0;
+      const bAct = matched && b.id === matched.id ? 1 : 0;
+      if (aAct !== bAct) return bAct - aAct;
+      return (b.lastUsedAt || b.updatedAt || 0) - (a.lastUsedAt || a.updatedAt || 0);
+    });
+    return {
+      ok: true,
+      encrypted: this._canEncrypt(),
+      keyringTarget: this.keyring.targetName,
+      keyringError,
+      current: this._buildCurrentPublic(activeCred, matched),
+      accounts: sorted.map((a) => this._toPublicAccount(a, activeCred))
+    };
   }
 
   async fetchGoogleUserInfo(accessToken) {
@@ -869,6 +1648,8 @@ class AccountManager {
       name: acc.name || '',
       picture: acc.picture || '',
       authMethod: acc.authMethod || 'consumer',
+      subscriptionTier: acc.subscriptionTier || acc.quota?.subscriptionTier || '',
+      rawTier: acc.rawTier || acc.quota?.rawTier || '',
       rtPreview: acc.rtPreview || maskRefreshToken(acc.refreshToken),
       hasRt: Boolean(acc.refreshToken),
       isActive,
@@ -912,6 +1693,8 @@ class AccountManager {
       name: matchedAccount?.name || '',
       picture: matchedAccount?.picture || '',
       authMethod: activeCred.authMethod || matchedAccount?.authMethod || 'consumer',
+      subscriptionTier: matchedAccount?.subscriptionTier || matchedAccount?.quota?.subscriptionTier || '',
+      rawTier: matchedAccount?.rawTier || matchedAccount?.quota?.rawTier || '',
       rtPreview: maskRefreshToken(activeCred.refreshToken),
       hasRt: Boolean(activeCred.refreshToken),
       tokenFresh: isAccessTokenFresh(activeCred.accessToken, activeCred.expiry, 30_000),
@@ -923,8 +1706,10 @@ class AccountManager {
   async readActiveCredential() {
     try {
       const raw = await this.keyring.readRaw();
-      if (!raw) return null;
-      return parseKeyringBlob(raw);
+      const cred = raw ? parseKeyringBlob(raw) : null;
+      this._lastActiveCred = cred;
+      this._lastActiveCredAt = Date.now();
+      return cred;
     } catch {
       return null;
     }
@@ -936,6 +1721,8 @@ class AccountManager {
     try {
       const raw = await this.keyring.readRaw();
       if (raw) activeCred = parseKeyringBlob(raw);
+      this._lastActiveCred = activeCred;
+      this._lastActiveCredAt = Date.now();
     } catch (err) {
       keyringError = err?.message || '读取系统凭证失败';
     }
@@ -963,21 +1750,7 @@ class AccountManager {
       }
     }
 
-    const sorted = this._accounts.slice().sort((a, b) => {
-      const aAct = matched && a.id === matched.id ? 1 : 0;
-      const bAct = matched && b.id === matched.id ? 1 : 0;
-      if (aAct !== bAct) return bAct - aAct;
-      return (b.lastUsedAt || b.updatedAt || 0) - (a.lastUsedAt || a.updatedAt || 0);
-    });
-
-    return {
-      ok: true,
-      encrypted: this._canEncrypt(),
-      keyringTarget: this.keyring.targetName,
-      keyringError,
-      current: this._buildCurrentPublic(activeCred, matched),
-      accounts: sorted.map((a) => this._toPublicAccount(a, activeCred))
-    };
+    return this._buildStateSnapshot(activeCred, keyringError);
   }
 
   _upsertAccountInternal(entry) {
@@ -1006,6 +1779,9 @@ class AccountManager {
       if (entry.name) existing.name = String(entry.name).trim().slice(0, 80);
       if (entry.picture) existing.picture = String(entry.picture).trim();
       if (entry.authMethod) existing.authMethod = String(entry.authMethod).trim();
+      if (entry.oauthClientKey) existing.oauthClientKey = String(entry.oauthClientKey).trim();
+      if (entry.subscriptionTier) existing.subscriptionTier = String(entry.subscriptionTier).trim();
+      if (entry.rawTier) existing.rawTier = String(entry.rawTier).trim();
       if (typeof entry.defaultProjectId === 'string' && entry.defaultProjectId.trim()) {
         existing.defaultProjectId = entry.defaultProjectId.trim();
       }
@@ -1027,6 +1803,9 @@ class AccountManager {
       name: String(entry.name || '').trim().slice(0, 80),
       picture: String(entry.picture || '').trim(),
       authMethod: String(entry.authMethod || 'consumer').trim() || 'consumer',
+      oauthClientKey: String(entry.oauthClientKey || '').trim(),
+      subscriptionTier: String(entry.subscriptionTier || entry.quota?.subscriptionTier || '').trim(),
+      rawTier: String(entry.rawTier || entry.quota?.rawTier || '').trim(),
       rtHash,
       rtPreview: maskRefreshToken(rt),
       refreshToken: rt,
@@ -1069,6 +1848,43 @@ class AccountManager {
       }
 
       let liveQuota = quota;
+      let directTier = '';
+      let directRawTier = '';
+      let directProjectId = cache.defaultProjectId || '';
+
+      if (!liveQuota && this.fetchImpl) {
+        const probeAcc = {
+          refreshToken: cred.refreshToken,
+          accessToken: cred.accessToken && cred.accessToken !== EXPIRED_SENTINEL_ACCESS ? cred.accessToken : '',
+          tokenExpiry: cred.expiry || '',
+          expiresIn: cred.expiresIn || 0,
+          authMethod: cred.authMethod || 'consumer',
+          oauthClientKey: '',
+          email,
+          name,
+          picture,
+          defaultProjectId: directProjectId,
+          subscriptionTier: '',
+          rawTier: '',
+          quota: null
+        };
+        const directRes = await this._fetchAccountQuotaDirect(probeAcc);
+        if (directRes.ok) {
+          liveQuota = directRes.quota;
+          if (probeAcc.email && !email) email = probeAcc.email;
+          if (probeAcc.name && !name) name = probeAcc.name;
+          if (probeAcc.picture && !picture) picture = probeAcc.picture;
+          if (probeAcc.defaultProjectId) directProjectId = probeAcc.defaultProjectId;
+          directTier = probeAcc.subscriptionTier || directRes.quota?.subscriptionTier || '';
+          directRawTier = probeAcc.rawTier || directRes.quota?.rawTier || '';
+          if (probeAcc.accessToken && probeAcc.accessToken !== cred.accessToken) {
+            cred.accessToken = probeAcc.accessToken;
+            cred.expiry = probeAcc.tokenExpiry || cred.expiry;
+            cred.expiresIn = probeAcc.expiresIn || cred.expiresIn;
+          }
+        }
+      }
+
       if (!liveQuota && typeof this.fetchQuota === 'function') {
         try {
           const q = await this.fetchQuota(this.getCustomAgyPath());
@@ -1086,7 +1902,9 @@ class AccountManager {
         name,
         picture,
         authMethod: cred.authMethod,
-        defaultProjectId: cache.defaultProjectId || '',
+        subscriptionTier: directTier || liveQuota?.subscriptionTier || '',
+        rawTier: directRawTier || liveQuota?.rawTier || '',
+        defaultProjectId: directProjectId,
         onboardingJson: cache.onboardingJson || '',
         quota: liveQuota || undefined,
         status: 'ok',
@@ -1202,6 +2020,31 @@ class AccountManager {
       this._writeCliCacheFiles(prevCache);
     };
 
+    // Fast path: when verify is requested and direct HTTP is available, validate RT & fetch fresh
+    // access_token + quota BEFORE mutating the OS keyring (~1s instead of ~15s agy subprocess).
+    let directVerified = false;
+    let quotaRes = null;
+    if (verify && this.fetchImpl) {
+      const directRes = await this._fetchAccountQuotaDirect(targetAccount);
+      if (directRes.ok) {
+        directVerified = true;
+        quotaRes = directRes.quota;
+      } else if (directRes.authFatal) {
+        const errMsg = formatAuthError(directRes.error || 'Refresh Token 无效、已过期或账号受限');
+        targetAccount.status = 'error';
+        targetAccount.lastError = errMsg;
+        targetAccount.updatedAt = Date.now();
+        this._saveVault();
+        const state = this._buildStateSnapshot(prevCred);
+        return {
+          ok: false,
+          rolledBack: Boolean(rollbackOnFail),
+          error: errMsg,
+          state
+        };
+      }
+    }
+
     // 2. Write target credential & restore/reset per-account CLI cache files
     const payloadStr = buildKeyringPayload({
       accessToken: targetAccount.accessToken,
@@ -1210,7 +2053,7 @@ class AccountManager {
       expiresIn: targetAccount.expiresIn,
       authMethod: targetAccount.authMethod,
       email: targetAccount.email,
-      forceRefresh: verify && !isAccessTokenFresh(targetAccount.accessToken, targetAccount.tokenExpiry)
+      forceRefresh: verify && !directVerified && !isAccessTokenFresh(targetAccount.accessToken, targetAccount.tokenExpiry)
     });
 
     try {
@@ -1224,14 +2067,29 @@ class AccountManager {
       };
     }
 
+    const writtenCred = parseKeyringBlob(payloadStr);
+    if (writtenCred) {
+      this._lastActiveCred = writtenCred;
+      this._lastActiveCredAt = Date.now();
+    }
+
     this._writeCliCacheFiles({
       defaultProjectId: targetAccount.defaultProjectId || null,
       onboardingJson: targetAccount.onboardingJson || null
     });
 
-    // 3. Optional live verification via `agy /usage` + `/credits` + Google userinfo
-    let quotaRes = null;
-    if (verify && typeof this.fetchQuota === 'function') {
+    // 3. Optional live verification: if direct HTTP already succeeded, skip slow agy CLI probe;
+    // otherwise fall back to `agy /usage` + `/credits` + Google userinfo.
+    if (verify && directVerified) {
+      if (quotaRes?.ok) {
+        targetAccount.quota = quotaRes;
+      }
+      targetAccount.status = 'ok';
+      targetAccount.lastError = '';
+      targetAccount.lastUsedAt = Date.now();
+      targetAccount.updatedAt = Date.now();
+      this._saveVault();
+    } else if (verify && typeof this.fetchQuota === 'function') {
       try {
         quotaRes = await this.fetchQuota(this.getCustomAgyPath());
       } catch (err) {
@@ -1342,7 +2200,9 @@ class AccountManager {
       this._saveVault();
     }
 
-    const state = await this.getState({ syncActive: false });
+    const state = directVerified && writtenCred
+      ? this._buildStateSnapshot(writtenCred)
+      : await this.getState({ syncActive: false });
     return {
       ok: true,
       autoBackedUp,
@@ -1484,8 +2344,10 @@ class AccountManager {
         }
 
         await this.keyring.deleteRaw();
+        this._lastActiveCred = null;
+        this._lastActiveCredAt = Date.now();
         this._writeCliCacheFiles({ defaultProjectId: null, onboardingJson: null });
-        const state = await this.getState({ syncActive: false });
+        const state = this._buildStateSnapshot(null);
         return { ok: true, autoBackedUp, state };
       });
     });
@@ -1494,12 +2356,16 @@ class AccountManager {
   async recordActiveQuota(quotaRes) {
     if (!quotaRes || !quotaRes.ok) return false;
     try {
-      const raw = await this.keyring.readRaw();
-      const cred = raw ? parseKeyringBlob(raw) : null;
+      const cred =
+        this._lastActiveCred && Date.now() - this._lastActiveCredAt < 15_000
+          ? this._lastActiveCred
+          : await this.readActiveCredential();
       if (!cred) return false;
       const matched = this._findAccountByCred(cred);
       if (!matched) return false;
       matched.quota = quotaRes;
+      if (quotaRes.subscriptionTier) matched.subscriptionTier = quotaRes.subscriptionTier;
+      if (quotaRes.rawTier) matched.rawTier = quotaRes.rawTier;
       matched.status = 'ok';
       matched.lastError = '';
       if (cred.accessToken && cred.accessToken !== EXPIRED_SENTINEL_ACCESS) {
@@ -1513,6 +2379,94 @@ class AccountManager {
     } catch {
       return false;
     }
+  }
+
+  // Fast direct-HTTP quota refresh for the currently active CLI account (<1s vs ~14s agy subprocess).
+  // Falls back cleanly to `this.fetchQuota` (agy CLI) only when direct HTTP is unavailable or hits a transport error.
+  async refreshActiveQuota({ forceKeyring = false, allowCliFallback = true } = {}) {
+    let activeCred = null;
+    if (!forceKeyring && this._lastActiveCred && Date.now() - this._lastActiveCredAt < 15_000) {
+      activeCred = this._lastActiveCred;
+    } else {
+      activeCred = await this.readActiveCredential();
+    }
+
+    if (activeCred && (activeCred.accessToken || activeCred.refreshToken) && this.fetchImpl) {
+      const matched = this._findAccountByCred(activeCred);
+      const target = matched || {
+        refreshToken: activeCred.refreshToken || '',
+        accessToken: activeCred.accessToken && activeCred.accessToken !== EXPIRED_SENTINEL_ACCESS ? activeCred.accessToken : '',
+        tokenExpiry: activeCred.expiry || '',
+        expiresIn: activeCred.expiresIn || 0,
+        authMethod: activeCred.authMethod || 'consumer',
+        oauthClientKey: '',
+        email: normalizeEmail(activeCred.email || ''),
+        name: '',
+        picture: '',
+        defaultProjectId: '',
+        subscriptionTier: '',
+        rawTier: '',
+        quota: null
+      };
+
+      // Sync fresher access token from live keyring if available
+      if (
+        matched &&
+        activeCred.accessToken &&
+        activeCred.accessToken !== EXPIRED_SENTINEL_ACCESS &&
+        isAccessTokenFresh(activeCred.accessToken, activeCred.expiry, 60_000) &&
+        !isAccessTokenFresh(matched.accessToken, matched.tokenExpiry, 60_000)
+      ) {
+        matched.accessToken = activeCred.accessToken;
+        matched.tokenExpiry = activeCred.expiry || matched.tokenExpiry;
+        matched.expiresIn = activeCred.expiresIn || matched.expiresIn;
+      }
+
+      const directRes = await this._fetchAccountQuotaDirect(target);
+      if (directRes.ok) {
+        if (matched && this._accounts.includes(matched)) {
+          matched.quota = directRes.quota;
+          matched.status = 'ok';
+          matched.lastError = '';
+          matched.updatedAt = Date.now();
+          try { this._saveVault(); } catch {}
+        }
+        return directRes.quota;
+      }
+      if (directRes.authFatal) {
+        const errMsg = formatAuthError(directRes.error);
+        if (matched && this._accounts.includes(matched)) {
+          matched.status = 'error';
+          matched.lastError = errMsg;
+          matched.updatedAt = Date.now();
+          try { this._saveVault(); } catch {}
+        }
+        return {
+          ok: false,
+          fetchedAt: Date.now(),
+          source: 'direct-http',
+          groups: [],
+          credits: null,
+          error: errMsg
+        };
+      }
+    }
+
+    if (allowCliFallback && typeof this.fetchQuota === 'function') {
+      const cliQuota = await this.fetchQuota(this.getCustomAgyPath());
+      if (cliQuota && cliQuota.ok) {
+        this.recordActiveQuota(cliQuota).catch(() => {});
+      }
+      return cliQuota;
+    }
+
+    return {
+      ok: false,
+      fetchedAt: Date.now(),
+      groups: [],
+      credits: null,
+      error: activeCred ? '无法连接配额服务，请检查网络或代理设置' : '当前未登录 Antigravity 账号'
+    };
   }
 
   async _probeAccountQuotaLocked(acc, { isOrigActive = false, onSwapped = null, onOrigUpdated = null } = {}) {
@@ -1608,16 +2562,73 @@ class AccountManager {
   }
 
   async refreshAccountQuota(accountId, { force = false } = {}) {
+    const target = this._accounts.find((a) => a.id === accountId);
+    if (!target) {
+      return { ok: false, error: '未找到指定账号' };
+    }
+    if (!target.refreshToken && !isAccessTokenFresh(target.accessToken, target.tokenExpiry, 15_000)) {
+      return { ok: false, error: '该账号缺少 Refresh Token，无法刷新额度' };
+    }
+
+    // Fast path: Direct HTTP quota refresh without touching OS keyring or interrupting active chats
+    if (this.fetchImpl) {
+      const activeCredPromise =
+        this._lastActiveCred && Date.now() - this._lastActiveCredAt < 15_000
+          ? Promise.resolve(this._lastActiveCred)
+          : this.readActiveCredential().catch(() => null);
+
+      const [directRes, activeCred] = await Promise.all([
+        this._fetchAccountQuotaDirect(target),
+        activeCredPromise
+      ]);
+
+      const activeMatched = this._findAccountByCred(activeCred);
+      const isOrigActive = Boolean(activeMatched && target.id === activeMatched.id);
+
+      let finalRes = directRes;
+      // Only fall back to agy CLI when it's already the active account (zero keyring swap) and error wasn't auth-fatal
+      if (!finalRes.ok && !finalRes.authFatal && isOrigActive && typeof this.fetchQuota === 'function') {
+        try {
+          const cliQ = await this.fetchQuota(this.getCustomAgyPath());
+          if (cliQ && cliQ.ok) {
+            finalRes = { ok: true, quota: cliQ, error: '' };
+          }
+        } catch {}
+      }
+
+      if (this._accounts.includes(target)) {
+        if (finalRes.ok) {
+          target.quota = finalRes.quota;
+          if (finalRes.quota?.subscriptionTier) target.subscriptionTier = finalRes.quota.subscriptionTier;
+          if (finalRes.quota?.rawTier) target.rawTier = finalRes.quota.rawTier;
+          target.status = 'ok';
+          target.lastError = '';
+          target.updatedAt = Date.now();
+        } else {
+          target.status = 'error';
+          target.lastError = formatAuthError(finalRes.error || '获取额度失败');
+          target.updatedAt = Date.now();
+        }
+        try { this._saveVault(); } catch {}
+      }
+
+      const state = this._buildStateSnapshot(activeCred);
+      const errMsg = finalRes.ok ? '' : formatAuthError(finalRes.error || '获取额度失败');
+      return {
+        ok: Boolean(finalRes.ok),
+        error: errMsg,
+        isActive: isOrigActive,
+        account: state.accounts.find((a) => a.id === target.id) || null,
+        quota: finalRes.ok ? finalRes.quota : null,
+        activeQuota: isOrigActive && finalRes.ok ? finalRes.quota : null,
+        state
+      };
+    }
+
+    // Legacy fallback when fetchImpl is unavailable: swap OS keyring and invoke agy CLI
     return this._withLock(async () => {
       if (typeof this.fetchQuota !== 'function') {
         return { ok: false, error: '当前环境未配置额度查询接口' };
-      }
-      const target = this._accounts.find((a) => a.id === accountId);
-      if (!target) {
-        return { ok: false, error: '未找到指定账号' };
-      }
-      if (!target.refreshToken) {
-        return { ok: false, error: '该账号缺少 Refresh Token，无法刷新额度' };
       }
 
       let origRaw = null;
@@ -1677,7 +2688,149 @@ class AccountManager {
     });
   }
 
-  async refreshAllQuotas({ force = false, onProgress = null } = {}) {
+  async refreshAllQuotas({ force = false, onProgress = null, concurrency = 5, slideDelayMs = 150 } = {}) {
+    if (this._refreshAllRunning) {
+      return { ok: false, error: '已有全量刷新任务正在执行，请稍候…' };
+    }
+
+    const eligible = this._accounts.filter((a) => Boolean(a.refreshToken));
+    if (eligible.length === 0) {
+      return { ok: false, error: '账号库暂无可刷新的已保存账号（请先导入或添加账号）' };
+    }
+
+    // Fast path: Sliding-window concurrent direct HTTP refresh (zero keyring swap, safe while chats are running)
+    if (this.fetchImpl) {
+      this._refreshAllRunning = true;
+      this._cancelRefreshAllRequested = false;
+      const abortCtrl = typeof AbortController === 'function' ? new AbortController() : null;
+      this._refreshAllAbortController = abortCtrl;
+
+      const maxConc = Math.max(1, Math.min(12, Number(concurrency) || 5));
+      const slotDelay = Math.max(0, Math.min(2000, Number.isFinite(slideDelayMs) ? Number(slideDelayMs) : 150));
+
+      // Read live keyring in parallel with HTTP requests so we don't pay PowerShell startup latency up front
+      const cachedCred = this._lastActiveCred;
+      const activeCredPromise =
+        cachedCred && Date.now() - this._lastActiveCredAt < 15_000
+          ? Promise.resolve(cachedCred)
+          : this.readActiveCredential().catch(() => cachedCred || null);
+      const hintMatched = this._findAccountByCred(cachedCred);
+
+      const ordered = eligible.slice().sort((a, b) => {
+        const aAct = hintMatched && a.id === hintMatched.id ? 1 : 0;
+        const bAct = hintMatched && b.id === hintMatched.id ? 1 : 0;
+        return bAct - aAct;
+      });
+
+      const results = [];
+      let succeeded = 0;
+      let failed = 0;
+      let completed = 0;
+      let cancelled = false;
+      let nextIdx = 0;
+      const quotaByAccountId = new Map();
+
+      const emitProgress = (acc, ok, errMsg = '') => {
+        if (typeof onProgress !== 'function') return;
+        try {
+          const pubAccounts = this._accounts.map((x) => this._toPublicAccount(x, this._lastActiveCred));
+          onProgress({
+            current: completed,
+            total: ordered.length,
+            accountId: acc.id,
+            label: acc.label || acc.email || acc.rtPreview || acc.id,
+            ok,
+            error: errMsg,
+            accounts: pubAccounts
+          });
+        } catch {}
+      };
+
+      const runWorker = async () => {
+        while (true) {
+          if (this._cancelRefreshAllRequested || abortCtrl?.signal?.aborted) {
+            cancelled = true;
+            return;
+          }
+          const idx = nextIdx++;
+          if (idx >= ordered.length) return;
+          const acc = ordered[idx];
+
+          const res = await this._fetchAccountQuotaDirect(acc, { signal: abortCtrl?.signal || null });
+
+          // If cancelled while in flight, do not poison account status with a false error
+          if (res.aborted || this._cancelRefreshAllRequested) {
+            cancelled = true;
+            return;
+          }
+
+          if (res.ok) {
+            if (this._accounts.includes(acc)) {
+              acc.quota = res.quota;
+              if (res.quota?.subscriptionTier) acc.subscriptionTier = res.quota.subscriptionTier;
+              if (res.quota?.rawTier) acc.rawTier = res.quota.rawTier;
+              acc.status = 'ok';
+              acc.lastError = '';
+              acc.updatedAt = Date.now();
+            }
+            quotaByAccountId.set(acc.id, res.quota);
+            succeeded++;
+            completed++;
+            results.push({ id: acc.id, ok: true, error: '' });
+            emitProgress(acc, true, '');
+          } else {
+            const errMsg = formatAuthError(res.error || '获取额度失败');
+            if (this._accounts.includes(acc)) {
+              acc.status = 'error';
+              acc.lastError = errMsg;
+              acc.updatedAt = Date.now();
+            }
+            failed++;
+            completed++;
+            results.push({ id: acc.id, ok: false, error: errMsg });
+            emitProgress(acc, false, errMsg);
+          }
+
+          if (slotDelay > 0 && nextIdx < ordered.length && !this._cancelRefreshAllRequested) {
+            await sleepCancelable(slotDelay, abortCtrl?.signal || null);
+          }
+        }
+      };
+
+      try {
+        const workerCount = Math.min(maxConc, ordered.length);
+        const workers = Array.from({ length: workerCount }, () => runWorker());
+        await Promise.all(workers);
+      } finally {
+        this._refreshAllRunning = false;
+        this._refreshAllAbortController = null;
+        this._cancelRefreshAllRequested = false;
+      }
+
+      // Single atomic disk flush after the entire concurrent batch finishes
+      if (results.length > 0) {
+        try { this._saveVault(); } catch {}
+      }
+
+      const liveActiveCred = await activeCredPromise;
+      const activeMatched = this._findAccountByCred(liveActiveCred);
+      const activeQuota = activeMatched ? quotaByAccountId.get(activeMatched.id) || null : null;
+      const state = this._buildStateSnapshot(liveActiveCred);
+
+      return {
+        ok: true,
+        cancelled,
+        total: ordered.length,
+        completed: results.length,
+        succeeded,
+        failed,
+        results,
+        activeQuota,
+        state
+      };
+    }
+
+    // Legacy fallback when fetchImpl is unavailable: serial keyring-swap + agy CLI
     return this._withLock(async () => {
       if (typeof this.fetchQuota !== 'function') {
         return { ok: false, error: '当前环境未配置额度查询接口' };
@@ -1701,12 +2854,6 @@ class AccountManager {
       const origCache = this._readCliCacheFiles();
       const origMatched = this._findAccountByCred(origCred);
 
-      const eligible = this._accounts.filter((a) => Boolean(a.refreshToken));
-      if (eligible.length === 0) {
-        return { ok: false, error: '账号库暂无可刷新的已保存账号（请先导入或添加账号）' };
-      }
-
-      // Refresh the currently active account first (avoids an unnecessary keyring swap before reading it)
       const ordered = eligible.slice().sort((a, b) => {
         const aAct = origMatched && a.id === origMatched.id ? 1 : 0;
         const bAct = origMatched && b.id === origMatched.id ? 1 : 0;
@@ -1915,10 +3062,16 @@ function formatAuthError(rawErr) {
   if (/invalid_grant|expired or revoked|revoked/i.test(msg)) {
     return `Refresh Token 已失效或已被撤销 (invalid_grant)：${msg.slice(0, 180)}`;
   }
+  if (isValidationRequiredText(msg)) {
+    return `账号需要完成 Google 安全验证后方可使用：${msg.slice(0, 180)}`;
+  }
+  if (/tos_violation|terms of service|403|forbidden/i.test(msg)) {
+    return `账号权限受限或被禁用 (403)：${msg.slice(0, 180)}`;
+  }
   if (/not logged in|unauthenticated|unauthorized|401/i.test(msg)) {
     return `认证未通过（RT 可能不匹配 Antigravity 客户端或已过期）：${msg.slice(0, 180)}`;
   }
-  if (/timeout|timed out|eof|connectex|enotfound|econnrefused|proxy/i.test(msg)) {
+  if (/timeout|timed out|eof|connectex|enotfound|econnrefused|proxy|abort|fetch failed/i.test(msg)) {
     return `连接 Google 认证服务超时或网络异常（请检查代理设置）：${msg.slice(0, 180)}`;
   }
   return msg.length > 220 ? `${msg.slice(0, 220)}…` : msg;
@@ -1929,9 +3082,14 @@ module.exports = {
   DEFAULT_KEYRING_USER,
   KeyringAdapter,
   AccountManager,
+  EndpointHealthTracker,
   parseKeyringBlob,
   buildKeyringPayload,
   parseRtImportInput,
   maskRefreshToken,
-  isAccessTokenFresh
+  isAccessTokenFresh,
+  normalizeSubscriptionTier,
+  normalizeQuotaSummaryPayload,
+  parseOAuthClientsInput,
+  loadConfiguredOAuthClients
 };

@@ -822,17 +822,32 @@ class MobileBridgeServer {
     const merged = new Map();
     const hidden = this.storage.getHiddenCliIds();
     const sideCliIds = typeof this.storage.getSideChatCliIds === 'function' ? this.storage.getSideChatCliIds() : new Set();
+    if (this.sideChatManager?.liveRuns) {
+      for (const ctx of this.sideChatManager.liveRuns.values()) {
+        const scid = ctx?.thread?.sideCliConvId;
+        if (scid) sideCliIds.add(scid);
+      }
+    }
+    const liveLocalToCli = new Map();
+    for (const ctx of this.liveRuns.values()) {
+      const localId = ctx?.convId || ctx?.conv?.id;
+      const cliId = ctx?.conv?.conversationId;
+      if (localId && cliId && localId !== cliId) {
+        liveLocalToCli.set(localId, cliId);
+      }
+    }
     const settings = this.storage.getSettings();
     for (const c of scanCliConversations(80, '', { excludeIds: sideCliIds })) {
       if (!hidden.has(c.id) && !sideCliIds.has(c.id)) merged.set(c.id, c);
     }
     for (const [id, meta] of Object.entries(this.storage.getAllConversationMeta())) {
-      if (sideCliIds.has(id) || (meta.conversationId && sideCliIds.has(meta.conversationId))) continue;
-      const existing = merged.get(id) || (meta.conversationId ? merged.get(meta.conversationId) : null);
-      if (existing && meta.conversationId && meta.conversationId !== id) merged.delete(meta.conversationId);
+      const effectiveCliId = meta.conversationId || liveLocalToCli.get(id) || null;
+      if (sideCliIds.has(id) || (effectiveCliId && sideCliIds.has(effectiveCliId))) continue;
+      const existing = merged.get(id) || (effectiveCliId ? merged.get(effectiveCliId) : null);
+      if (existing && effectiveCliId && effectiveCliId !== id) merged.delete(effectiveCliId);
       merged.set(id, {
         id,
-        conversationId: meta.conversationId || (existing ? existing.conversationId : null),
+        conversationId: effectiveCliId || (existing ? existing.conversationId : null),
         title: meta.title || (existing ? existing.title : '新对话'),
         source: meta.source || 'desktop',
         model: meta.model || (existing ? existing.model : settings.model),
@@ -2378,6 +2393,7 @@ class MobileBridgeServer {
       conv: { ...conv, messages: conv.messages.map(sanitizeMsgForWire) }
     });
 
+    let boundCliConvId = conv.conversationId || '';
     this.runner.runTurn(
       {
         runId,
@@ -2396,6 +2412,14 @@ class MobileBridgeServer {
         onEvent: (evt) => {
           if (!this._isRunStillOwned(conv.id, runId, conv.conversationId)) return;
           this._applyRunEventToMsg(ctx, 'agy', { event: evt });
+          if (conv.conversationId && conv.conversationId !== boundCliConvId && /^[0-9a-f-]{20,}$/i.test(conv.conversationId)) {
+            boundCliConvId = conv.conversationId;
+            try {
+              if (this.storage.getConversationMeta(conv.id)) {
+                this.storage.updateConversationMeta(conv.id, { conversationId: conv.conversationId });
+              }
+            } catch {}
+          }
           scheduleStreamBroadcast();
         },
         onRawOutput: (text) => {
@@ -3241,12 +3265,10 @@ class MobileBridgeServer {
 
     // GET /api/quota
     if (req.method === 'GET' && pathname === '/api/quota') {
-      const quota = await fetchQuotaStatus(settings.customAgyPath);
+      const am = this._getAccounts();
+      const quota = await am.refreshActiveQuota({ forceKeyring: false, allowCliFallback: true });
       if (quota && quota.ok) {
         this._cachedQuota = quota;
-        this._getAccounts()
-          .recordActiveQuota(quota)
-          .catch(() => {});
       }
       return this._sendJson(res, 200, { ok: true, quota });
     }

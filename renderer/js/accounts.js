@@ -49,6 +49,19 @@
     return m || '个人版';
   }
 
+  function renderTierPill(acc) {
+    const tier = String(acc?.subscriptionTier || acc?.quota?.subscriptionTier || '').trim().toUpperCase();
+    if (!tier) return '';
+    const map = {
+      ULTRA: { label: 'Ultra', cls: 'tier-ultra' },
+      PRO: { label: 'Pro', cls: 'tier-pro' },
+      FREE: { label: 'Free', cls: 'tier-free' },
+      ENTERPRISE: { label: 'Enterprise', cls: 'tier-enterprise' }
+    };
+    const info = map[tier] || { label: tier, cls: 'neutral' };
+    return `<span class="acc-pill ${info.cls}">${AG.escapeHtml(info.label)}</span>`;
+  }
+
   function formatQuotaGroupShortName(rawName) {
     const s = String(rawName || '').trim();
     if (/gemini/i.test(s)) return 'Gemini';
@@ -372,6 +385,7 @@
             <span class="acc-pop-info">
               <span class="acc-pop-head-row">
                 <span class="acc-pop-name">${AG.escapeHtml(title)}</span>
+                ${renderTierPill(a)}
                 ${a.isActive ? '<span class="acc-pop-cur">当前</span>' : ''}
               </span>
               <span class="acc-pop-sub">${AG.escapeHtml(sub)}</span>
@@ -497,6 +511,7 @@
             <div class="acc-cur-text">
               <div class="acc-cur-title-row">
                 <strong>${AG.escapeHtml(getDisplayTitle(cur))}</strong>
+                ${renderTierPill(cur)}
                 <span class="acc-pill neutral">${AG.escapeHtml(formatAuthMethodBadge(cur.authMethod))}</span>
                 ${tokenBadge}
               </div>
@@ -594,6 +609,7 @@
           : `<div class="acc-item-title-row">
               <span class="acc-item-name">${AG.escapeHtml(title)}</span>
               ${statusBadge}
+              ${renderTierPill(a)}
               <span class="acc-pill neutral">${AG.escapeHtml(formatAuthMethodBadge(a.authMethod))}</span>
             </div>`;
 
@@ -606,7 +622,7 @@
         const primaryActionBtn = a.isActive
           ? `<button type="button" class="insp-mini-btn" data-acc-action="refresh-quota" data-id="${AG.escapeHtml(a.id)}" ${busy ? 'disabled' : ''}>刷新额度</button>`
           : `<button type="button" class="insp-mini-btn primary" data-acc-action="switch" data-id="${AG.escapeHtml(a.id)}" ${busy ? 'disabled' : ''}>切换</button>
-             <button type="button" class="insp-mini-btn" data-acc-action="refresh-quota" data-id="${AG.escapeHtml(a.id)}" title="单独查询该账号实时额度（查完自动恢复原账号）" ${busy || !a.hasRt ? 'disabled' : ''}>刷新额度</button>`;
+             <button type="button" class="insp-mini-btn" data-acc-action="refresh-quota" data-id="${AG.escapeHtml(a.id)}" title="直连查询该账号实时额度（不切换当前登录账号）" ${busy || !a.hasRt ? 'disabled' : ''}>刷新额度</button>`;
 
         return `<div class="acc-item ${a.isActive ? 'active' : ''} ${a.status === 'error' ? 'has-error' : ''}" data-account-id="${AG.escapeHtml(a.id)}">
           <div class="acc-item-top">
@@ -1019,7 +1035,7 @@
       }
       AG.renderQuotaCard?.();
       const summary = res.cancelled
-        ? `已停止刷新：已完成 ${res.completed}/${res.total} 个（成功 ${res.succeeded}，失败 ${res.failed}），已恢复原账号`
+        ? `已停止刷新：已完成 ${res.completed}/${res.total} 个（成功 ${res.succeeded}，失败 ${res.failed}）`
         : res.failed > 0
           ? `全部额度刷新完成：成功 ${res.succeeded} 个，失败 ${res.failed} 个`
           : `已刷新全部 ${res.succeeded} 个账号的实时额度`;

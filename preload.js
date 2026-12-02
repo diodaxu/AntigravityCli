@@ -45,7 +45,7 @@ contextBridge.exposeInMainWorld('antigravityAPI', {
   listTemplates: () => ipcRenderer.invoke('templates:list'),
   saveTemplates: (templates) => ipcRenderer.invoke('templates:save', templates),
   getCliDiagnostics: (cwd) => ipcRenderer.invoke('cli:diagnostics', cwd),
-  getQuotaStatus: () => ipcRenderer.invoke('quota:get'),
+  getQuotaStatus: (opts) => ipcRenderer.invoke('quota:get', opts),
 
   // Account Switching & RT Login
   getAccountsState: () => ipcRenderer.invoke('accounts:get-state'),

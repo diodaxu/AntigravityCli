@@ -950,7 +950,7 @@
     AG.state.quotaLoading = true;
     AG.renderQuotaCard();
     try {
-      const res = await AG.api.getQuotaStatus();
+      const res = await AG.api.getQuotaStatus({ force: Boolean(force) });
       AG.state.quota = res;
       AG.state.lastQuotaFetchAt = Date.now();
       if (res && res.ok && AG.els.accountsModal?.style.display === 'flex') {
@@ -1003,7 +1003,9 @@
     const pctText = info.usedTokens > 0 && info.pct < 0.1 ? '<0.1%' : `${info.pct.toFixed(1)}%`;
     const levelCls = info.pct >= 80 ? 'q-low' : info.pct >= 50 ? 'q-mid' : 'q-accent';
     const conv = AG.state.activeConv;
-    const canCompact = Boolean(conv && conv.messages?.length > 0 && !AG.state.activeRuns.has(conv.id));
+    const canHandoff = Boolean(conv && conv.messages?.length > 0 && !AG.state.activeRuns.has(conv.id));
+    const hasCliSession = Boolean(conv?.conversationId && !/^local-/i.test(String(conv.conversationId)));
+    const canCompact = Boolean(canHandoff && hasCliSession);
 
     AG.els.contextPopover.innerHTML = `
       <div class="cp-head">
@@ -1024,10 +1026,10 @@
         <div class="cp-stat-row"><span>提示缓存命中率</span><span>${info.cacheHitRate}% (${AG.formatNumber(info.totalCache)})</span></div>
       </div>
       <div class="cp-actions">
-        <button class="cp-compact-btn" id="btn-compact-context" ${canCompact ? '' : 'disabled'} title="发送 /compact 压缩当前会话上下文">
+        <button class="cp-compact-btn" id="btn-compact-context" ${canCompact ? '' : 'disabled'} title="${hasCliSession ? '发送 /compact 压缩当前会话上下文' : '当前会话尚未建立 CLI 对话记录，发送首条消息后即可压缩'}">
           一键压缩上下文 (/compact)
         </button>
-        <button class="cp-handoff-btn" id="btn-handoff-new-chat" ${canCompact ? '' : 'disabled'} title="提炼当前会话结论、改动文件与任务进度，以轻量摘要开启全新对话">
+        <button class="cp-handoff-btn" id="btn-handoff-new-chat" ${canHandoff ? '' : 'disabled'} title="提炼当前会话结论、改动文件与任务进度，以轻量摘要开启全新对话">
           ✨ 带摘要开新对话（轻量续聊）
         </button>
       </div>`;

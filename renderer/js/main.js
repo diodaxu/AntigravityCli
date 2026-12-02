@@ -1411,7 +1411,7 @@
         msg.text = AG.getAssistantPlainMarkdown(msg);
       } else if (!result?.ok && result?.error && !msg.error) {
         msg.error = result.error;
-      } else if (!AG.getAssistantPlainMarkdown(msg) && !msg.error && msg._stderr) {
+      } else if (!AG.getAssistantPlainMarkdown(msg) && !msg.error && !msg.contextCompacted && msg._stderr) {
         msg.error = msg._stderr.trim();
       }
 

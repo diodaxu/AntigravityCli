@@ -5710,6 +5710,19 @@
     return '个人版';
   }
 
+  function mAccTierPill(acc) {
+    const tier = String(acc?.subscriptionTier || acc?.quota?.subscriptionTier || '').trim().toUpperCase();
+    if (!tier) return '';
+    const map = {
+      ULTRA: { label: 'Ultra', cls: 'tier-ultra' },
+      PRO: { label: 'Pro', cls: 'tier-pro' },
+      FREE: { label: 'Free', cls: 'tier-free' },
+      ENTERPRISE: { label: 'Enterprise', cls: 'tier-enterprise' }
+    };
+    const info = map[tier] || { label: tier, cls: '' };
+    return `<span class="m-acc-pill ${info.cls}">${esc(info.label)}</span>`;
+  }
+
   const M_GEM_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M12 2C12 7.5 7.5 12 2 12H12V2Z" fill="#ea4335"/><path d="M12 2C12 7.5 16.5 12 22 12H12V2Z" fill="#fbbc05"/><path d="M12 22C12 16.5 16.5 12 22 12H12V22Z" fill="#34a853"/><path d="M12 22C12 16.5 7.5 12 2 12H12V22Z" fill="#4285f4"/></svg>';
   const M_CLAUDE_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg>';
   const M_CLOCK_SVG = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>';
@@ -5936,6 +5949,7 @@
             <div class="m-acc-body">
               <div class="m-acc-title-row">
                 <span class="m-acc-title">${esc(mAccTitle(cur))}</span>
+                ${mAccTierPill(cur)}
                 <span class="m-acc-pill ok">当前生效</span>
               </div>
               <div class="m-acc-meta">${esc((cur.email && cur.label ? cur.email + ' · ' : '') + mAccAuthBadge(cur.authMethod) + (cur.rtPreview ? ' · RT ' + cur.rtPreview : ''))}</div>
@@ -5962,7 +5976,10 @@
               const title = mAccTitle(a);
               const subText = a.label && a.email ? a.email : (a.rtPreview ? `RT: ${a.rtPreview}` : mAccAuthBadge(a.authMethod));
               const qs = mAccQuotaSummary(a.quota);
-              const metaPills = [`<span class="m-acc-pill">${esc(mAccAuthBadge(a.authMethod))}</span>`];
+              const metaPills = [];
+              const tierHtml = mAccTierPill(a);
+              if (tierHtml) metaPills.push(tierHtml);
+              metaPills.push(`<span class="m-acc-pill">${esc(mAccAuthBadge(a.authMethod))}</span>`);
               if (qs && qs.credits !== null && qs.credits > 0) {
                 metaPills.push(`<span class="m-acc-pill">积分 ${fmtNum(qs.credits)}</span>`);
               }
@@ -6171,7 +6188,7 @@
         renderDrawerQuota();
       }
       const msg = res.cancelled
-        ? `已停止刷新：已完成 ${res.completed}/${res.total} 个，已恢复原账号`
+        ? `已停止刷新：已完成 ${res.completed}/${res.total} 个`
         : res.failed > 0
           ? `全部额度刷新完成：成功 ${res.succeeded} 个，失败 ${res.failed} 个`
           : `已刷新全部 ${res.succeeded} 个账号的实时额度`;
@@ -7703,7 +7720,8 @@
       if (!state.quota) refreshQuota();
       if (!state.accountsState) refreshMobileAccounts(true);
       const info = computeContextInfo();
-      const canCompact = Boolean(state.activeConv?.messages?.length > 0 && !state.activeRuns[state.activeConv.id]);
+      const hasCliSession = Boolean(state.activeConv?.conversationId && !/^local-/i.test(String(state.activeConv.conversationId)));
+      const canCompact = Boolean(state.activeConv?.messages?.length > 0 && hasCliSession && !state.activeRuns[state.activeConv.id]);
       const ctxCls = info.pct >= 80 ? 'low' : info.pct >= 50 ? 'mid' : 'accent';
       const groupsHtml = (state.quota?.groups || [])
         .map(

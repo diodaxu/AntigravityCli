@@ -7390,6 +7390,26 @@ button.orch-file-chip.clickable:hover {
   color: var(--text-secondary);
 }
 
+.acc-pill.tier-ultra {
+  background: linear-gradient(135deg, rgba(168, 85, 247, 0.22), rgba(236, 72, 153, 0.2));
+  color: #c084fc;
+}
+
+.acc-pill.tier-pro {
+  background: rgba(59, 130, 246, 0.18);
+  color: #60a5fa;
+}
+
+.acc-pill.tier-enterprise {
+  background: rgba(20, 184, 166, 0.18);
+  color: #2dd4bf;
+}
+
+.acc-pill.tier-free {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-secondary);
+}
+
 .acc-tabs {
   display: flex;
   align-items: center;

@@ -2741,6 +2741,11 @@ function steerOrchestration({ conversationId, action = 'post', target = '', mess
   };
 }
 
+function isSlashCommandPrompt(prompt) {
+  const trimmed = String(prompt || '').trimStart();
+  return /^\/[a-zA-Z][a-zA-Z0-9_-]*(?:\s|$)/.test(trimmed);
+}
+
 class AgyRunner {
   constructor() {
     this.activeProcesses = new Map();
@@ -2762,7 +2767,11 @@ class AgyRunner {
     } = options;
 
     const bin = findAgyBinary(customAgyPath);
-    const args = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
+    const rawPrompt = String(prompt || '');
+    // CLI slash commands (/compact, /help, /plan, etc.) are only expanded by agy in text input mode;
+    // keep normal prompts on stream-json so regular chats stay 100% untouched.
+    const useTextInput = isSlashCommandPrompt(rawPrompt);
+    const args = ['--input-format', useTextInput ? 'text' : 'stream-json', '--output-format', 'stream-json'];
 
     if (conversationId && !/^local-/i.test(String(conversationId))) {
       args.push('-r', conversationId);
@@ -2828,8 +2837,12 @@ class AgyRunner {
 
     child.stdin.on('error', () => {});
     try {
-      const payload = JSON.stringify({ event: 'user', message: { content: String(prompt || '') } });
-      child.stdin.write(`${payload}\n`);
+      if (useTextInput) {
+        child.stdin.write(rawPrompt.trimStart(), 'utf8');
+      } else {
+        const payload = JSON.stringify({ event: 'user', message: { content: rawPrompt } });
+        child.stdin.write(`${payload}\n`);
+      }
       child.stdin.end();
     } catch (err) {
       appendStderr(`Failed to write prompt to stdin: ${err.message}\n`);
@@ -3110,5 +3123,6 @@ module.exports = {
   recomputeMsgUsage,
   sanitizeMsgForWire,
   applyStreamEventToMsg,
+  isSlashCommandPrompt,
   AgyRunner
 };
