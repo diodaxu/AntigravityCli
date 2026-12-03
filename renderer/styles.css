@@ -2668,6 +2668,35 @@ mark.find-highlight.active {
 }
 .msg-error-actions {
   flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.msg-auth-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 5px;
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  background: rgba(56, 189, 248, 0.16);
+  color: #bae6fd;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+}
+.msg-auth-btn:hover {
+  background: #0284c7;
+  color: #fff;
+}
+[data-theme="light"] .msg-auth-btn {
+  color: #0369a1;
+  background: rgba(2, 132, 199, 0.1);
+}
+[data-theme="light"] .msg-auth-btn:hover {
+  background: #0284c7;
+  color: #fff;
 }
 .msg-retry-btn {
   height: 26px;

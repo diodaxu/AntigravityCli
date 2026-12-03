@@ -132,6 +132,7 @@
     accountsSearch: '',
     editingAccountId: '',
     rtInputMasked: false,
+    authConfirmOpen: false,
     // Mobile remote bridge state
     mobileStatus: null,
     mobileQrTab: 'pair',

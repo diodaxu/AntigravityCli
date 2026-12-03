@@ -956,6 +956,7 @@ class AccountManager {
     this._endpointHealth = new EndpointHealthTracker();
     this._lastActiveCred = null;
     this._lastActiveCredAt = 0;
+    this._authFailure = null;
     this._accounts = this._loadVault();
   }
 
@@ -1715,6 +1716,89 @@ class AccountManager {
     }
   }
 
+  _credKey(cred) {
+    if (!cred) return '';
+    if (cred.refreshToken) return sha256Hex(cred.refreshToken);
+    if (cred.accessToken && cred.accessToken !== EXPIRED_SENTINEL_ACCESS) return sha256Hex(cred.accessToken);
+    return '';
+  }
+
+  markAuthRequired(rawErr, cred = null) {
+    const targetCred = cred || this._lastActiveCred;
+    const credKey = this._credKey(targetCred);
+    const errMsg = formatAuthError(rawErr || '当前账号登录已失效或已掉线，请重新登录或切换账号');
+    this._authFailure = { error: errMsg, at: Date.now(), credKey };
+    const matched = this._findAccountByCred(targetCred);
+    if (matched && this._accounts.includes(matched)) {
+      matched.status = 'error';
+      matched.lastError = errMsg;
+      matched.updatedAt = Date.now();
+      try { this._saveVault(); } catch {}
+    }
+    return this._buildStateSnapshot(targetCred);
+  }
+
+  markAuthenticated() {
+    this._authFailure = null;
+  }
+
+  async ensureActiveAuthReady({ allowCache = true } = {}) {
+    let activeCred = null;
+    if (allowCache && this._lastActiveCred && Date.now() - this._lastActiveCredAt < 15_000) {
+      activeCred = this._lastActiveCred;
+    } else {
+      activeCred = await this.readActiveCredential();
+    }
+
+    if (!activeCred || (!activeCred.accessToken && !activeCred.refreshToken)) {
+      return {
+        ok: false,
+        authRequired: true,
+        reason: 'not_logged_in',
+        error: '当前未登录 Antigravity 账号，请先登录或切换账号',
+        state: this._buildStateSnapshot(null)
+      };
+    }
+
+    const credKey = this._credKey(activeCred);
+    const matched = this._findAccountByCred(activeCred);
+
+    if (this._authFailure) {
+      if (this._authFailure.credKey && credKey && this._authFailure.credKey !== credKey) {
+        // User signed into a different credential externally; clear stale failure.
+        this._authFailure = null;
+      } else {
+        return {
+          ok: false,
+          authRequired: true,
+          reason: 'expired',
+          accountId: matched?.id || '',
+          email: matched?.email || activeCred.email || '',
+          label: matched?.label || '',
+          authMethod: activeCred.authMethod || matched?.authMethod || 'consumer',
+          error: this._authFailure.error,
+          state: this._buildStateSnapshot(activeCred)
+        };
+      }
+    }
+
+    if (matched && matched.status === 'error' && /invalid_grant|expired or revoked|revoked/i.test(String(matched.lastError || ''))) {
+      return {
+        ok: false,
+        authRequired: true,
+        reason: 'expired',
+        accountId: matched.id,
+        email: matched.email || activeCred.email || '',
+        label: matched.label || '',
+        authMethod: activeCred.authMethod || matched.authMethod || 'consumer',
+        error: matched.lastError,
+        state: this._buildStateSnapshot(activeCred)
+      };
+    }
+
+    return { ok: true, activeCred };
+  }
+
   async getState({ syncActive = true } = {}) {
     let activeCred = null;
     let keyringError = '';
@@ -1912,6 +1996,7 @@ class AccountManager {
         lastUsedAt: Date.now()
       });
       this._saveVault();
+      this._authFailure = null;
 
       const state = await this.getState({ syncActive: false });
       return {
@@ -2200,6 +2285,7 @@ class AccountManager {
       this._saveVault();
     }
 
+    this._authFailure = null;
     const state = directVerified && writtenCred
       ? this._buildStateSnapshot(writtenCred)
       : await this.getState({ syncActive: false });
@@ -2346,6 +2432,7 @@ class AccountManager {
         await this.keyring.deleteRaw();
         this._lastActiveCred = null;
         this._lastActiveCredAt = Date.now();
+        this._authFailure = null;
         this._writeCliCacheFiles({ defaultProjectId: null, onboardingJson: null });
         const state = this._buildStateSnapshot(null);
         return { ok: true, autoBackedUp, state };
@@ -2391,6 +2478,33 @@ class AccountManager {
       activeCred = await this.readActiveCredential();
     }
 
+    if (!activeCred || (!activeCred.accessToken && !activeCred.refreshToken)) {
+      return {
+        ok: false,
+        authRequired: true,
+        fetchedAt: Date.now(),
+        groups: [],
+        credits: null,
+        error: '当前未登录 Antigravity 账号'
+      };
+    }
+
+    const activeCredKey = this._credKey(activeCred);
+    if (
+      !forceKeyring &&
+      this._authFailure &&
+      (!this._authFailure.credKey || !activeCredKey || this._authFailure.credKey === activeCredKey)
+    ) {
+      return {
+        ok: false,
+        authRequired: true,
+        fetchedAt: Date.now(),
+        groups: [],
+        credits: null,
+        error: this._authFailure.error
+      };
+    }
+
     if (activeCred && (activeCred.accessToken || activeCred.refreshToken) && this.fetchImpl) {
       const matched = this._findAccountByCred(activeCred);
       const target = matched || {
@@ -2424,6 +2538,7 @@ class AccountManager {
 
       const directRes = await this._fetchAccountQuotaDirect(target);
       if (directRes.ok) {
+        this.markAuthenticated();
         if (matched && this._accounts.includes(matched)) {
           matched.quota = directRes.quota;
           matched.status = 'ok';
@@ -2435,14 +2550,10 @@ class AccountManager {
       }
       if (directRes.authFatal) {
         const errMsg = formatAuthError(directRes.error);
-        if (matched && this._accounts.includes(matched)) {
-          matched.status = 'error';
-          matched.lastError = errMsg;
-          matched.updatedAt = Date.now();
-          try { this._saveVault(); } catch {}
-        }
+        this.markAuthRequired(directRes.error, activeCred);
         return {
           ok: false,
+          authRequired: true,
           fetchedAt: Date.now(),
           source: 'direct-http',
           groups: [],
@@ -2455,7 +2566,19 @@ class AccountManager {
     if (allowCliFallback && typeof this.fetchQuota === 'function') {
       const cliQuota = await this.fetchQuota(this.getCustomAgyPath());
       if (cliQuota && cliQuota.ok) {
+        this.markAuthenticated();
         this.recordActiveQuota(cliQuota).catch(() => {});
+        return cliQuota;
+      }
+      if (isAuthFailureText(cliQuota?.error || '')) {
+        const errMsg = formatAuthError(cliQuota.error);
+        this.markAuthRequired(cliQuota.error, activeCred);
+        return {
+          ...(cliQuota || {}),
+          ok: false,
+          authRequired: true,
+          error: errMsg
+        };
       }
       return cliQuota;
     }
@@ -3056,6 +3179,14 @@ class AccountManager {
   }
 }
 
+function isAuthFailureText(rawText) {
+  const s = String(rawText || '').trim();
+  if (!s) return false;
+  return /(?:invalid_grant|expired\s+or\s+revoked|unauthenticated|unauthorized|not\s+logged\s+in|login\s+required|sign\s*in\s+required|re-?authenticate|authentication\s+(?:failed|required|expired)|token\s*(?:has\s*)?(?:expired|revoked|invalid)|HTTP\s*401\b|\bstatus\s*[:=]?\s*401\b|accounts\.google\.com\/o\/oauth2|paste\s+(?:the\s+|this\s+)?(?:authorization\s+)?code|请将此代码粘贴|完成身份认证|当前未登录|登录已失效)/i.test(
+    s
+  );
+}
+
 function formatAuthError(rawErr) {
   const msg = String(rawErr || '').trim();
   if (!msg) return 'RT 验证失败，请检查 Refresh Token 是否有效以及网络/代理连接';
@@ -3091,5 +3222,6 @@ module.exports = {
   normalizeSubscriptionTier,
   normalizeQuotaSummaryPayload,
   parseOAuthClientsInput,
-  loadConfiguredOAuthClients
+  loadConfiguredOAuthClients,
+  isAuthFailureText
 };

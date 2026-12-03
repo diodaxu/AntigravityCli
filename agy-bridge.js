@@ -32,7 +32,18 @@ function execText(bin, args, options = {}) {
     execFile(
       bin,
       args,
-      { windowsHide: true, timeout: options.timeout || 8000, maxBuffer: 2 * 1024 * 1024, cwd: options.cwd },
+      {
+        windowsHide: true,
+        timeout: options.timeout || 8000,
+        maxBuffer: 2 * 1024 * 1024,
+        cwd: options.cwd,
+        env: {
+          ...process.env,
+          BROWSER: 'none',
+          NO_BROWSER: '1',
+          ...(options.env || {})
+        }
+      },
       (err, stdout, stderr) => {
         resolve({
           ok: !err,
@@ -141,7 +152,16 @@ const DEFAULT_MODELS = [
 function listModels(customAgyPath) {
   return new Promise((resolve) => {
     const bin = findAgyBinary(customAgyPath);
-    execFile(bin, ['models'], { windowsHide: true, timeout: 15000, maxBuffer: 2 * 1024 * 1024 }, (_err, stdout, stderr) => {
+    execFile(
+      bin,
+      ['models'],
+      {
+        windowsHide: true,
+        timeout: 15000,
+        maxBuffer: 2 * 1024 * 1024,
+        env: { ...process.env, BROWSER: 'none', NO_BROWSER: '1' }
+      },
+      (_err, stdout, stderr) => {
       const models = [];
       const text = `${stdout || ''}\n${stderr || ''}`;
       for (const line of text.split(/\r?\n/)) {
@@ -656,6 +676,16 @@ async function generateGitCommitMessage({ runner, storage, accountManager, cwd, 
   }
   if (accountManager && typeof accountManager.isSwappingCredentials === 'function' && accountManager.isSwappingCredentials()) {
     return { ok: false, busy: true, error: '当前正在切换账号或刷新额度，请稍候几秒后再试' };
+  }
+  if (accountManager && typeof accountManager.ensureActiveAuthReady === 'function') {
+    const authCheck = await accountManager.ensureActiveAuthReady().catch(() => ({ ok: true }));
+    if (authCheck && !authCheck.ok && authCheck.authRequired) {
+      return {
+        ok: false,
+        authRequired: true,
+        error: authCheck.error || '当前账号已掉线或未登录，请先重新登录或切换账号'
+      };
+    }
   }
   const settings = storage && typeof storage.getSettings === 'function' ? storage.getSettings() : {};
   const targetCwd = cwd || settings.cwd;
@@ -2861,7 +2891,9 @@ class AgyRunner {
       env: {
         ...process.env,
         NO_COLOR: '1',
-        FORCE_COLOR: '0'
+        FORCE_COLOR: '0',
+        BROWSER: 'none',
+        NO_BROWSER: '1'
       }
     });
 
@@ -2907,6 +2939,33 @@ class AgyRunner {
     };
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    let lastAuthSig = '';
+    const maybeNotifyAuthPrompt = (chunkText, isErr = false) => {
+      if (settled) return;
+      const sig = detectAuthSignal(chunkText);
+      if (!sig.matched) return;
+      // If agy dropped into an interactive OAuth prompt while we are deferring stdin (e.g. /compact),
+      // stop waiting and close stdin so it exits cleanly instead of hanging until fallback timeout.
+      if (!stdinSent && (sig.authUrl || sig.needsCode)) {
+        stdinSent = true;
+        clearDeferTimers();
+        try { child.stdin.end(); } catch {}
+      }
+      if (typeof callbacks.onAuthPrompt !== 'function') return;
+      const key = `${sig.authUrl}|${sig.needsCode ? 1 : 0}|${sig.isAuthError ? 1 : 0}`;
+      if (key === lastAuthSig) return;
+      lastAuthSig = key;
+      try {
+        callbacks.onAuthPrompt({
+          runId,
+          authUrl: sig.authUrl,
+          needsCode: sig.needsCode,
+          isAuthError: sig.isAuthError || isErr,
+          excerpt: sig.excerpt
+        });
+      } catch {}
+    };
+
     const finishTurn = (result) => {
       if (settled) return;
       settled = true;
@@ -2946,9 +3005,13 @@ class AgyRunner {
         }
         if (evt.event === 'result') {
           gotResult = true;
+          if (evt.result?.status === 'ERROR' && evt.result?.error) {
+            maybeNotifyAuthPrompt(evt.result.error, true);
+          }
         }
         callbacks.onEvent(evt);
       } catch {
+        maybeNotifyAuthPrompt(trimmed, false);
         callbacks.onRawOutput(trimmed);
       }
     });
@@ -2956,6 +3019,7 @@ class AgyRunner {
     child.stderr.on('data', (chunk) => {
       const text = chunk.toString('utf8');
       appendStderr(text);
+      maybeNotifyAuthPrompt(text, true);
       callbacks.onStderr(text);
     });
 
@@ -3010,6 +3074,33 @@ class AgyRunner {
       this.stopRun(runId);
     }
   }
+}
+
+function stripAnsi(str) {
+  return String(str || '').replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+}
+
+function detectAuthSignal(rawText) {
+  const clean = stripAnsi(rawText).trim();
+  if (!clean) {
+    return { matched: false, authUrl: '', needsCode: false, isAuthError: false, excerpt: '' };
+  }
+  const urlMatch = clean.match(/https:\/\/(?:accounts\.google\.com\/o\/oauth2[^\s"'<>]+|antigravity\.google\/[^\s"'<>]*auth[^\s"'<>]*)/i);
+  const authUrl = urlMatch ? urlMatch[0].replace(/[),.;]+$/, '') : '';
+  const needsCode = /(?:paste\s+(?:the\s+|this\s+)?(?:authorization\s+)?code|enter\s+(?:the\s+|your\s+)?(?:authorization\s+|verification\s+)?code|authorization\s+code|请将此代码粘贴|粘贴.*(?:授权码|代码)|完成身份认证|open.*browser.*sign\s*in)/i.test(
+    clean
+  );
+  const isAuthError = /(?:invalid_grant|unauthenticated|unauthorized|token\s*(?:has\s*)?(?:expired|revoked|invalid)|not\s+logged\s+in|login\s+required|sign\s*in\s+required|re-?authenticate|authentication\s+(?:failed|required|expired)|HTTP\s*401\b|\bstatus\s*[:=]?\s*401\b)/i.test(
+    clean
+  );
+  const matched = Boolean(authUrl || needsCode || isAuthError);
+  return {
+    matched,
+    authUrl,
+    needsCode,
+    isAuthError,
+    excerpt: clean.slice(0, 280)
+  };
 }
 
 function getAssistantPlainText(msg) {
@@ -3217,5 +3308,7 @@ module.exports = {
   extractSlashCommandName,
   isSlashCommandPrompt,
   isCliLocalSlashCommand,
+  stripAnsi,
+  detectAuthSignal,
   AgyRunner
 };

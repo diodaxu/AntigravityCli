@@ -40,7 +40,7 @@ const {
 } = require('./agy-bridge');
 const { StorageManager } = require('./storage');
 const { SideChatManager } = require('./side-chat');
-const { AccountManager } = require('./account-manager');
+const { AccountManager, isAuthFailureText } = require('./account-manager');
 const { generateQrSvg } = require('./qrcode-svg');
 
 const gzipAsync = util.promisify(zlib.gzip);
@@ -796,10 +796,15 @@ class MobileBridgeServer {
     this._warmInFlight = (async () => {
       try {
         const settings = this.storage.getSettings();
+        const am = this._getAccounts();
+        const authCheck = await am.ensureActiveAuthReady().catch(() => ({ ok: true }));
+        const canQueryAuthed = Boolean(authCheck && authCheck.ok);
         const [models, agyVersion, quota] = await Promise.all([
-          listModels(settings.customAgyPath).catch(() => this._cachedModels || []),
+          canQueryAuthed ? listModels(settings.customAgyPath).catch(() => this._cachedModels || []) : Promise.resolve(this._cachedModels || []),
           getAgyVersion(settings.customAgyPath).catch(() => this._cachedVersion || ''),
-          fetchQuotaStatus(settings.customAgyPath).catch(() => this._cachedQuota)
+          canQueryAuthed
+            ? am.refreshActiveQuota({ forceKeyring: false, allowCliFallback: true }).catch(() => this._cachedQuota)
+            : Promise.resolve(this._cachedQuota)
         ]);
         if (Array.isArray(models) && models.length > 0) {
           this._cachedModels = models;
@@ -2209,9 +2214,21 @@ class MobileBridgeServer {
   }
 
   async dispatchMobilePrompt(params) {
-    const am = this._getAccountManager ? this._getAccountManager() : this._fallbackAccountManager;
+    const am = this._getAccounts();
     if (am && typeof am.isSwappingCredentials === 'function' && am.isSwappingCredentials()) {
       return { ok: false, busy: true, error: '电脑端正在切换账号或刷新账号额度，请稍候几秒后再发送' };
+    }
+    const authCheck = await am.ensureActiveAuthReady().catch(() => ({ ok: true }));
+    if (authCheck && !authCheck.ok && authCheck.authRequired) {
+      if (authCheck.state) {
+        this.broadcastWs({ event: 'accounts:updated', state: authCheck.state });
+      }
+      return {
+        ok: false,
+        authRequired: true,
+        state: authCheck.state || null,
+        error: authCheck.error || '当前电脑端账号未登录或已掉线，请在电脑端或账号弹窗重新登录/切换账号后重试'
+      };
     }
     const settings = this.storage.getSettings();
     const convId = params.convId || uid('local');
@@ -2433,6 +2450,12 @@ class MobileBridgeServer {
           if (!this._isRunStillOwned(conv.id, runId, conv.conversationId)) return;
           this._applyRunEventToMsg(ctx, 'stderr', { text });
         },
+        onAuthPrompt: (info) => {
+          if (!this._isRunStillOwned(conv.id, runId, conv.conversationId)) return;
+          const st = am.markAuthRequired(info?.excerpt || '账号登录已失效，请重新登录或切换账号');
+          this.broadcastWs({ event: 'accounts:updated', state: st });
+          this.onDesktopSync({ type: 'mobile:accounts-changed', state: st, quota: null });
+        },
         onDone: (result) => {
           if (ctx._broadcastTimer) {
             clearTimeout(ctx._broadcastTimer);
@@ -2458,6 +2481,13 @@ class MobileBridgeServer {
           this._applyRunEventToMsg(ctx, 'done', { result });
           delete assistantMsg._stepUsage;
           delete assistantMsg._stderr;
+          if (assistantMsg.error && isAuthFailureText(assistantMsg.error)) {
+            const st = am.markAuthRequired(assistantMsg.error);
+            this.broadcastWs({ event: 'accounts:updated', state: st });
+            this.onDesktopSync({ type: 'mobile:accounts-changed', state: st, quota: null });
+          } else if (result?.ok) {
+            am.markAuthenticated();
+          }
 
           conv.updatedAt = Date.now();
           this.storage.saveConversation({
@@ -3711,9 +3741,18 @@ class MobileBridgeServer {
     // Side Chat endpoints (isolated companion chat synced across Desktop <-> Mobile)
     const sideSendMatch = pathname.match(/^\/api\/sidechat\/([^/]+)\/send$/);
     if (req.method === 'POST' && sideSendMatch) {
-      const am = this._getAccountManager ? this._getAccountManager() : this._fallbackAccountManager;
+      const am = this._getAccounts();
       if (am && typeof am.isSwappingCredentials === 'function' && am.isSwappingCredentials()) {
         return this._sendJson(res, 409, { ok: false, busy: true, error: '电脑端正在切换账号或刷新账号额度，请稍候几秒后再发送' });
+      }
+      const authCheck = await am.ensureActiveAuthReady().catch(() => ({ ok: true }));
+      if (authCheck && !authCheck.ok && authCheck.authRequired) {
+        return this._sendJson(res, 401, {
+          ok: false,
+          authRequired: true,
+          state: authCheck.state || null,
+          error: authCheck.error || '电脑端账号未登录或已掉线，请先重新登录或切换账号后重试'
+        });
       }
       const scopeId = decodeURIComponent(sideSendMatch[1]);
       const body = await this._readJsonBody(req, 1024 * 1024);

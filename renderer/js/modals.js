@@ -81,12 +81,13 @@
     }
   });
 
-  AG.showConfirm = function showConfirm({ title = '确认操作', message = '', okText = '确认', danger = true }) {
+  AG.showConfirm = function showConfirm({ title = '确认操作', message = '', okText = '确认', cancelText = '取消', danger = true }) {
     return new Promise((resolve) => {
       confirmResolver = resolve;
       AG.els.confirmTitle.textContent = title;
       AG.els.confirmMessage.textContent = message;
       AG.els.btnConfirmOk.textContent = okText;
+      if (AG.els.btnConfirmCancel) AG.els.btnConfirmCancel.textContent = cancelText;
       AG.els.btnConfirmOk.className = danger ? 'btn-danger' : 'btn-primary';
       AG.els.confirmModal.style.display = 'flex';
       AG.onModalOpened(AG.els.confirmModal);

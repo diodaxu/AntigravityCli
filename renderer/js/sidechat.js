@@ -337,8 +337,15 @@
       if (quoteText && !AG.state.sideChatQuote) {
         AG.state.sideChatQuote = quoteText;
       }
+      if (res?.state) {
+        AG.state.accountsState = res.state;
+        AG.renderAccountCard?.();
+      }
       AG.updateSideChatControls();
       AG.showToast(res?.error || '侧边聊天发送失败', 'error');
+      if (res?.authRequired && typeof AG.promptReconnectConfirm === 'function') {
+        AG.promptReconnectConfirm({ error: res.error || '' });
+      }
       return;
     }
 
@@ -428,9 +435,21 @@
           scheduleSideChatRender();
         }
       }
+    } else if (evt.type === 'sidechat:auth-prompt') {
+      if (evt.state && evt.state.ok) {
+        AG.state.accountsState = evt.state;
+        AG.renderAccountCard?.();
+      }
+      if (typeof AG.promptReconnectConfirm === 'function') {
+        AG.promptReconnectConfirm({ error: evt.info?.excerpt || '账号登录已失效，请重新登录或切换账号' });
+      }
     } else if (evt.type === 'sidechat:done') {
       AG.state.sideChatRunningScopes.delete(scopeId);
       AG.updateSideChatLiveBadge();
+      if (evt.state && evt.state.ok) {
+        AG.state.accountsState = evt.state;
+        AG.renderAccountCard?.();
+      }
       if (isViewingScope) {
         if (evt.thread) {
           AG.state.sideChatThread = evt.thread;
@@ -445,6 +464,9 @@
         if (AG.state.sideChatOpen) {
           AG.renderSideChatFeed(true);
         }
+      }
+      if (evt.authError && !evt.cancelled && typeof AG.promptReconnectConfirm === 'function') {
+        AG.promptReconnectConfirm({ error: evt.error || '账号登录已失效，请重新登录或切换账号' });
       }
     } else if (evt.type === 'sidechat:cleared') {
       AG.state.sideChatRunningScopes.delete(scopeId);

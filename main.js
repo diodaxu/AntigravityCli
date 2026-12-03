@@ -41,7 +41,7 @@ const {
 const { StorageManager } = require('./storage');
 const { MobileBridgeServer } = require('./mobile-bridge');
 const { SideChatManager } = require('./side-chat');
-const { AccountManager } = require('./account-manager');
+const { AccountManager, isAuthFailureText } = require('./account-manager');
 
 let mainWindow = null;
 let tray = null;
@@ -253,6 +253,27 @@ marked.setOptions({
   renderer,
   gfm: true,
   breaks: true
+});
+
+// Restrict GFM strikethrough to double tilde (~~text~~) only so single tildes used as ranges
+// (e.g. `12~15 ... 12~15`, `1~8`) stay literal instead of turning intervening text into <del>.
+const DOUBLE_TILDE_DEL_RE = /^~~(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))~~(?=[^~]|$)/;
+marked.use({
+  tokenizer: {
+    del(src) {
+      const cap = DOUBLE_TILDE_DEL_RE.exec(src);
+      if (cap) {
+        return {
+          type: 'del',
+          raw: cap[0],
+          text: cap[1],
+          tokens: this.lexer.inlineTokens(cap[1])
+        };
+      }
+      // Return undefined (NOT false) so marked does not fall back to the default single-tilde del rule
+      return undefined;
+    }
+  }
 });
 
 function buildConversationList() {
@@ -686,8 +707,10 @@ function refreshCliMetadataAsync(customAgyPath) {
   if (metadataRefreshInFlight) return metadataRefreshInFlight;
   metadataRefreshInFlight = (async () => {
     try {
+      const authCheck = await getAccountManager().ensureActiveAuthReady().catch(() => ({ ok: true }));
+      const canQueryModels = Boolean(authCheck && authCheck.ok);
       const [freshModels, freshVersion] = await Promise.all([
-        listModels(customAgyPath).catch(() => null),
+        canQueryModels ? listModels(customAgyPath).catch(() => null) : Promise.resolve(null),
         getAgyVersion(customAgyPath).catch(() => '')
       ]);
       let changed = false;
@@ -780,6 +803,10 @@ ipcMain.handle('settings:save', (_e, newSettings) => {
 
 ipcMain.handle('models:list', async () => {
   const settings = storage.getSettings();
+  const authCheck = await getAccountManager().ensureActiveAuthReady().catch(() => ({ ok: true }));
+  if (authCheck && !authCheck.ok && authCheck.authRequired) {
+    return cachedModels || DEFAULT_MODELS;
+  }
   const models = await listModels(settings.customAgyPath);
   if (Array.isArray(models) && models.length > 0) {
     cachedModels = models;
@@ -1531,13 +1558,28 @@ ipcMain.handle('history:push-prompt', (_e, text) => {
 });
 
 // Chat streaming
-ipcMain.handle('chat:send', (_e, payload) => {
+ipcMain.handle('chat:send', async (_e, payload) => {
   if (accountManager && accountManager.isSwappingCredentials()) {
     return {
       ok: false,
       conflict: true,
       credentialSwapping: true,
       error: '正在切换账号或刷新全部账号额度，请等待凭证恢复后再发送'
+    };
+  }
+  const authCheck = await getAccountManager().ensureActiveAuthReady().catch(() => ({ ok: true }));
+  if (authCheck && !authCheck.ok && authCheck.authRequired) {
+    if (authCheck.state) broadcastAccountsStateToMobile(authCheck.state);
+    return {
+      ok: false,
+      authRequired: true,
+      reason: authCheck.reason || 'expired',
+      accountId: authCheck.accountId || '',
+      email: authCheck.email || '',
+      label: authCheck.label || '',
+      authMethod: authCheck.authMethod || 'consumer',
+      state: authCheck.state || null,
+      error: authCheck.error || '当前账号已掉线或未登录，请先重新登录或切换账号'
     };
   }
   const settings = storage.getSettings();
@@ -1611,7 +1653,18 @@ ipcMain.handle('chat:send', (_e, payload) => {
         mainWindow?.webContents.send('chat:event', { runId, type: 'stderr', text });
         mobileBridge?.mirrorDesktopEvent(runId, 'stderr', { text });
       },
+      onAuthPrompt: (info) => {
+        const st = getAccountManager().markAuthRequired(info?.excerpt || '账号登录已失效，请重新登录或切换账号');
+        broadcastAccountsStateToMobile(st);
+        mainWindow?.webContents.send('chat:event', { runId, type: 'auth-prompt', info, state: st });
+      },
       onDone: (result) => {
+        if (result?.ok) {
+          getAccountManager().markAuthenticated();
+        } else if (!result?.cancelled && isAuthFailureText(result?.error || result?.stderr || '')) {
+          const st = getAccountManager().markAuthRequired(result?.error || result?.stderr || '');
+          broadcastAccountsStateToMobile(st);
+        }
         mainWindow?.webContents.send('chat:event', { runId, type: 'done', result });
         mobileBridge?.mirrorDesktopEvent(runId, 'done', { result });
       }
@@ -1938,6 +1991,19 @@ sideChatManager = new SideChatManager({
   runner,
   getConversationFull: getMainConversationForSideChat,
   onEvent: (evt) => {
+    if (evt?.type === 'sidechat:auth-prompt') {
+      const st = getAccountManager().markAuthRequired(evt?.info?.excerpt || '账号登录已失效，请重新登录或切换账号');
+      broadcastAccountsStateToMobile(st);
+      evt = { ...evt, state: st };
+    } else if (evt?.type === 'sidechat:done') {
+      if (evt.authError && !evt.cancelled) {
+        const st = getAccountManager().markAuthRequired(evt.error || '账号登录已失效');
+        broadcastAccountsStateToMobile(st);
+        evt = { ...evt, state: st };
+      } else if (!evt.error && !evt.cancelled) {
+        getAccountManager().markAuthenticated();
+      }
+    }
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('sidechat:event', evt);
     }
@@ -1951,12 +2017,27 @@ ipcMain.handle('sidechat:get', (_e, scopeId) => {
   return sideChatManager.getThread(scopeId || 'global');
 });
 
-ipcMain.handle('sidechat:send', (_e, payload) => {
+ipcMain.handle('sidechat:send', async (_e, payload) => {
   if (accountManager && accountManager.isSwappingCredentials()) {
     return {
       ok: false,
       busy: true,
       error: '正在切换账号或刷新全部账号额度，请稍候再发送'
+    };
+  }
+  const authCheck = await getAccountManager().ensureActiveAuthReady().catch(() => ({ ok: true }));
+  if (authCheck && !authCheck.ok && authCheck.authRequired) {
+    if (authCheck.state) broadcastAccountsStateToMobile(authCheck.state);
+    return {
+      ok: false,
+      authRequired: true,
+      reason: authCheck.reason || 'expired',
+      accountId: authCheck.accountId || '',
+      email: authCheck.email || '',
+      label: authCheck.label || '',
+      authMethod: authCheck.authMethod || 'consumer',
+      state: authCheck.state || null,
+      error: authCheck.error || '当前账号已掉线或未登录，请先重新登录或切换账号'
     };
   }
   return sideChatManager.send({ ...(payload || {}), origin: 'desktop' });

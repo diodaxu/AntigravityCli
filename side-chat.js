@@ -7,6 +7,7 @@ const {
   applyStreamEventToMsg
 } = require('./agy-bridge');
 const { StorageManager } = require('./storage');
+const { isAuthFailureText } = require('./account-manager');
 
 function sideUid(prefix = 'side') {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -322,6 +323,16 @@ class SideChatManager {
           if (!this._isRunStillOwned(scopeId, runId)) return;
           applyStreamEventToMsg(ctx, 'stderr', { text }, cliTarget);
         },
+        onAuthPrompt: (info) => {
+          if (!this._isRunStillOwned(scopeId, runId)) return;
+          assistantMsg.authError = true;
+          this._emit('sidechat:auth-prompt', {
+            scopeId,
+            runId,
+            origin,
+            info
+          });
+        },
         onDone: (result) => {
           if (ctx._broadcastTimer) {
             clearTimeout(ctx._broadcastTimer);
@@ -336,6 +347,9 @@ class SideChatManager {
           if (!owns) return;
 
           applyStreamEventToMsg(ctx, 'done', { result }, cliTarget);
+          if (assistantMsg.error && isAuthFailureText(assistantMsg.error)) {
+            assistantMsg.authError = true;
+          }
           delete assistantMsg._stepUsage;
           delete assistantMsg._stderr;
           thread.updatedAt = Date.now();
@@ -347,6 +361,7 @@ class SideChatManager {
             runId,
             origin,
             cancelled: Boolean(result?.cancelled),
+            authError: Boolean(assistantMsg.authError),
             error: assistantMsg.error || '',
             userMsg,
             msgSnapshot: snap,

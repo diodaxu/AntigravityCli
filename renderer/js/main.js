@@ -535,6 +535,13 @@
       }
 
       assistantMsg.error = sendRes.error || '发送请求失败';
+      if (sendRes.authRequired) {
+        assistantMsg.authError = true;
+        if (sendRes.state) {
+          AG.state.accountsState = sendRes.state;
+          AG.renderAccountCard?.();
+        }
+      }
       AG.showToast(assistantMsg.error, 'error');
       if (AG.state.activeConv?.id === conv.id) {
         AG.updateComposerControls();
@@ -542,6 +549,9 @@
       }
       AG.renderConversationList();
       await persistConversation(conv);
+      if (sendRes.authRequired && typeof AG.promptReconnectConfirm === 'function') {
+        AG.promptReconnectConfirm({ error: sendRes.error || '' });
+      }
     }
   }
 
@@ -1381,6 +1391,21 @@
         msg.statusText = text.slice(0, 80);
         scheduleIncrementalPatch(runCtx);
       }
+    } else if (type === 'auth-prompt' && payload?.info) {
+      const info = payload.info;
+      msg.authError = true;
+      msg.statusText = '检测到账号登录已失效，已阻止自动弹网页，等待确认…';
+      if (payload.state && payload.state.ok) {
+        AG.state.accountsState = payload.state;
+        AG.renderAccountCard?.();
+      }
+      scheduleIncrementalPatch(runCtx);
+      if (!runCtx._authPromptShown && typeof AG.promptReconnectConfirm === 'function') {
+        runCtx._authPromptShown = true;
+        AG.promptReconnectConfirm({
+          error: info.excerpt || '当前账号认证已失效，需要重新登录或切换账号'
+        });
+      }
     } else if (type === 'stderr' && text) {
       const clean = text.trim();
       if (clean && !clean.startsWith('Fetching ')) {
@@ -1413,6 +1438,14 @@
         msg.error = result.error;
       } else if (!AG.getAssistantPlainMarkdown(msg) && !msg.error && !msg.contextCompacted && msg._stderr) {
         msg.error = msg._stderr.trim();
+      }
+      if (msg.error && typeof AG.isAuthErrorText === 'function' && AG.isAuthErrorText(msg.error)) {
+        msg.authError = true;
+        AG.refreshAccountsState?.(true);
+        if (!runCtx._authPromptShown && AG.state.activeConv?.id === convId && typeof AG.promptReconnectConfirm === 'function') {
+          runCtx._authPromptShown = true;
+          AG.promptReconnectConfirm({ error: msg.error });
+        }
       }
 
       const isViewingThis = AG.state.activeConv?.id === convId;
@@ -3062,6 +3095,12 @@
       if (sideChatAskBtn) {
         const idx = Number(sideChatAskBtn.dataset.sidechatAsk);
         await AG.askInSideChat?.(idx);
+        return;
+      }
+
+      const authReconnectBtn = e.target.closest('[data-auth-reconnect-msg]');
+      if (authReconnectBtn) {
+        AG.openAccountsModal?.(AG.pickReconnectAccountsTab?.() || 'list');
         return;
       }
 

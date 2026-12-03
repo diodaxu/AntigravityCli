@@ -699,6 +699,44 @@
     }
   };
 
+  AG.isAuthErrorText = function isAuthErrorText(rawText) {
+    const s = String(rawText || '').trim();
+    if (!s) return false;
+    return /(?:invalid_grant|expired\s+or\s+revoked|unauthenticated|unauthorized|not\s+logged\s+in|login\s+required|sign\s*in\s+required|re-?authenticate|authentication\s+(?:failed|required|expired)|token\s*(?:has\s*)?(?:expired|revoked|invalid)|HTTP\s*401\b|\bstatus\s*[:=]?\s*401\b|accounts\.google\.com\/o\/oauth2|paste\s+(?:the\s+|this\s+)?(?:authorization\s+)?code|请将此代码粘贴|完成身份认证|当前未登录|登录已失效)/i.test(
+      s
+    );
+  };
+
+  AG.pickReconnectAccountsTab = function pickReconnectAccountsTab() {
+    const accounts = AG.state.accountsState?.accounts || [];
+    const hasBackup = accounts.some((a) => !a.isActive && a.status !== 'error');
+    if (hasBackup || accounts.length > 1) return 'list';
+    return 'rt';
+  };
+
+  AG.promptReconnectConfirm = async function promptReconnectConfirm({ error = '' } = {}) {
+    if (AG.state.authConfirmOpen) return false;
+    if (AG.els.accountsModal?.style.display === 'flex') return false;
+
+    AG.state.authConfirmOpen = true;
+    try {
+      const reasonLine = String(error || '当前 Antigravity 账号登录状态已失效或掉线').trim();
+      const ok = await AG.showConfirm({
+        title: '账号已掉线，是否重新登录？',
+        message: `检测到账号登录状态失效：\n${reasonLine}\n\n（已阻止自动弹出浏览器网页以防触发风控；点击「去重登 / 切号」后可切换其他账号、粘贴 RT 或手动发起浏览器登录。）`,
+        okText: '去重登 / 切号',
+        cancelText: '暂不登录',
+        danger: false
+      });
+      if (!ok) return false;
+
+      await AG.openAccountsModal(AG.pickReconnectAccountsTab());
+      return true;
+    } finally {
+      AG.state.authConfirmOpen = false;
+    }
+  };
+
   async function applySwitchResultQuota(res) {
     if (res?.quota && res.quota.ok) {
       AG.state.quota = res.quota;

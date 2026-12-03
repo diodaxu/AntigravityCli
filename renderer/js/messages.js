@@ -660,11 +660,16 @@
       .join(' · ');
   }
 
-  function buildErrorBoxHtml(errorText, msgIdx) {
+  function buildErrorBoxHtml(errorText, msgIdx, msg = null) {
     if (!errorText) return '';
+    const isAuthErr = Boolean(msg?.authError || (typeof AG.isAuthErrorText === 'function' && AG.isAuthErrorText(errorText)));
+    const authActions = isAuthErr
+      ? `<button class="msg-auth-btn" data-auth-reconnect-msg="${msgIdx}" title="打开账号管理重新登录或切换账号">🔑 重登 / 切号</button>`
+      : '';
     return `<div class="msg-error">
       <div class="msg-error-text">${AG.escapeHtml(errorText)}</div>
       <div class="msg-error-actions">
+        ${authActions}
         <button class="msg-retry-btn" data-retry-error-msg="${msgIdx}" title="移除报错并重新发送">↻ 重试</button>
       </div>
     </div>`;
@@ -1106,7 +1111,7 @@
                 msg.statusText || '正在生成回复...'
               )}</span></div>`
             : '';
-          const errorHtml = buildErrorBoxHtml(msg.error, i);
+          const errorHtml = buildErrorBoxHtml(msg.error, i, msg);
           const nextLive = `${streamingHtml}${errorHtml}`;
           liveEl.dataset.liveSig = nextLive;
           liveEl.innerHTML = nextLive;
@@ -1196,7 +1201,7 @@
             msg.statusText || '正在生成回复...'
           )}</span></div>`
         : '';
-      const errorHtml = buildErrorBoxHtml(msg.error, msgIdx);
+      const errorHtml = buildErrorBoxHtml(msg.error, msgIdx, msg);
       const nextLive = `${streamingHtml}${errorHtml}`;
       if (liveEl.dataset.liveSig !== nextLive) {
         liveEl.dataset.liveSig = nextLive;

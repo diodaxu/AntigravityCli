@@ -953,8 +953,11 @@
       const res = await AG.api.getQuotaStatus({ force: Boolean(force) });
       AG.state.quota = res;
       AG.state.lastQuotaFetchAt = Date.now();
-      if (res && res.ok && AG.els.accountsModal?.style.display === 'flex') {
+      if (res && ((res.ok && AG.els.accountsModal?.style.display === 'flex') || res.authRequired)) {
         AG.refreshAccountsState?.(true);
+      }
+      if (force && res && res.authRequired && typeof AG.promptReconnectConfirm === 'function') {
+        AG.promptReconnectConfirm({ error: res.error || '' });
       }
     } catch (err) {
       AG.state.quota = { ok: false, error: err?.message || '查询失败' };
