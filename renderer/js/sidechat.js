@@ -344,7 +344,11 @@
       AG.updateSideChatControls();
       AG.showToast(res?.error || '侧边聊天发送失败', 'error');
       if (res?.authRequired && typeof AG.promptReconnectConfirm === 'function') {
-        AG.promptReconnectConfirm({ error: res.error || '' });
+        AG.promptReconnectConfirm({
+          error: res.error || '',
+          reason: res.reason || '',
+          validationUrl: res.validationUrl || ''
+        });
       }
       return;
     }
@@ -441,7 +445,11 @@
         AG.renderAccountCard?.();
       }
       if (typeof AG.promptReconnectConfirm === 'function') {
-        AG.promptReconnectConfirm({ error: evt.info?.excerpt || '账号登录已失效，请重新登录或切换账号' });
+        AG.promptReconnectConfirm({
+          error: evt.info?.excerpt || '账号登录已失效，请重新登录或切换账号',
+          reason: evt.info?.isValidationRequired || evt.info?.validationUrl ? 'validation_required' : 'expired',
+          validationUrl: evt.info?.validationUrl || ''
+        });
       }
     } else if (evt.type === 'sidechat:done') {
       AG.state.sideChatRunningScopes.delete(scopeId);

@@ -1544,6 +1544,54 @@ mark.find-highlight.active {
 .msg-attach-img:hover {
   border-color: var(--accent);
 }
+.msg-attach-video {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 6px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  cursor: pointer;
+  max-width: 260px;
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s;
+}
+.msg-attach-video:hover {
+  border-color: var(--accent);
+  background: var(--bg-hover, var(--bg-surface));
+}
+.msg-attach-video-badge {
+  width: 28px;
+  height: 28px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: rgba(99, 102, 241, 0.18);
+  border: 1px solid rgba(99, 102, 241, 0.4);
+  color: var(--accent-hover, #818cf8);
+}
+.msg-attach-video-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+.msg-attach-video-name {
+  font-size: 12px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.msg-attach-video-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
 .msg-attach-img img {
   max-width: 168px;
   max-height: 110px;
@@ -2698,6 +2746,54 @@ mark.find-highlight.active {
   background: #0284c7;
   color: #fff;
 }
+.msg-auth-switch-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.42);
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s;
+}
+.msg-auth-switch-btn:hover {
+  border-color: var(--accent);
+  background: rgba(99, 102, 241, 0.22);
+}
+.acc-pop-auth-warn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.1);
+}
+.acc-pop-auth-warn-txt {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 11.5px;
+}
+.acc-pop-auth-warn-txt strong {
+  color: #fbbf24;
+  font-size: 12px;
+}
+[data-theme="light"] .acc-pop-auth-warn-txt strong {
+  color: #b45309;
+}
+.acc-pop-auth-warn-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
 .msg-retry-btn {
   height: 26px;
   padding: 0 10px;
@@ -2855,6 +2951,25 @@ mark.find-highlight.active {
   padding: 4px 8px 4px 4px;
   max-width: 260px;
   cursor: pointer;
+}
+
+.attach-chip-video {
+  padding: 4px 8px 4px 4px;
+  max-width: 260px;
+  cursor: pointer;
+}
+
+.attach-video-thumb {
+  width: 30px;
+  height: 30px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: rgba(99, 102, 241, 0.18);
+  border: 1px solid rgba(99, 102, 241, 0.42);
+  color: var(--accent-hover, #818cf8);
 }
 
 .attach-chip-img img {
@@ -4097,6 +4212,11 @@ mark.find-highlight.active {
   align-items: center;
   gap: 6px;
 }
+.lightbox-zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .lightbox-stage {
   padding: 14px;
   display: flex;
@@ -4110,6 +4230,33 @@ mark.find-highlight.active {
   max-height: 76vh;
   border-radius: var(--radius-sm);
   object-fit: contain;
+}
+.lightbox-stage video {
+  max-width: 86vw;
+  max-height: 76vh;
+  border-radius: var(--radius-sm);
+  background: #000;
+  outline: none;
+}
+.lightbox-video-fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px 24px;
+  text-align: center;
+  max-width: 440px;
+}
+.lightbox-video-fallback-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.lightbox-video-fallback-sub {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
 }
 
 /* Templates Manager */

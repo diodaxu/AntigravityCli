@@ -331,6 +331,11 @@
     lightboxModal: $('lightbox-modal'),
     lightboxCaption: $('lightbox-caption'),
     lightboxImg: $('lightbox-img'),
+    lightboxVideo: $('lightbox-video'),
+    lightboxZoomControls: $('lightbox-zoom-controls'),
+    lightboxVideoFallback: $('lightbox-video-fallback'),
+    btnLightboxOpen: $('btn-lightbox-open'),
+    btnLightboxFallbackOpen: $('btn-lightbox-fallback-open'),
     btnLightboxReveal: $('btn-lightbox-reveal'),
     btnCloseLightbox: $('btn-close-lightbox'),
     confirmModal: $('confirm-modal'),
@@ -338,6 +343,7 @@
     confirmMessage: $('confirm-message'),
     btnCloseConfirm: $('btn-close-confirm'),
     btnConfirmCancel: $('btn-confirm-cancel'),
+    btnConfirmAlt: $('btn-confirm-alt'),
     btnConfirmOk: $('btn-confirm-ok'),
     shortcutsModal: $('shortcuts-modal'),
     btnCloseShortcuts: $('btn-close-shortcuts'),
@@ -414,6 +420,10 @@
     btnAccDetectOauth: $('btn-acc-detect-oauth'),
     accModalFootHint: $('acc-modal-foot-hint'),
     toastContainer: $('toast-container')
+  };
+
+  AG.isVideoPath = function isVideoPath(filePath) {
+    return /\.(mp4|webm|mov|m4v|mkv|avi|ogv|flv|wmv|3gp|mpe?g)$/i.test(String(filePath || '').trim());
   };
 
   AG.toLocalFileUrl = function toLocalFileUrl(filePath) {
@@ -636,6 +646,8 @@
     for (const item of attached) {
       if (item?.isImage) {
         attachmentTokens += 1200;
+      } else if (item?.isVideo || AG.isVideoPath(item?.name || item?.path)) {
+        attachmentTokens += 4000;
       } else {
         const bytes = Number(item?.size) || 0;
         attachmentTokens += bytes > 0 ? Math.max(400, Math.min(4000, Math.ceil(bytes / 4))) : 600;

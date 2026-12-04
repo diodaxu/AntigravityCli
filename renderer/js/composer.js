@@ -11,10 +11,14 @@
     const out = [];
     for (const a of list.slice(0, 20)) {
       if (!a || typeof a.path !== 'string' || !a.path) continue;
+      const name = a.name || a.path.split(/[\\/]/).pop() || a.path;
+      const isImage = Boolean(a.isImage);
+      const isVideo = !isImage && Boolean(a.isVideo || AG.isVideoPath?.(name));
       out.push({
         path: a.path,
-        name: a.name || a.path.split(/[\\/]/).pop() || a.path,
-        isImage: Boolean(a.isImage),
+        name,
+        isImage,
+        isVideo,
         size: Number(a.size) || 0
       });
     }
@@ -25,13 +29,19 @@
     if (!Array.isArray(list) || list.length === 0) return [];
     return list
       .filter((a) => a && typeof a.path === 'string' && a.path)
-      .map((a) => ({
-        path: a.path,
-        name: a.name || a.path.split(/[\\/]/).pop() || a.path,
-        isImage: Boolean(a.isImage),
-        size: Number(a.size) || 0,
-        previewUrl: a.isImage ? AG.toLocalFileUrl(a.path) : null
-      }));
+      .map((a) => {
+        const name = a.name || a.path.split(/[\\/]/).pop() || a.path;
+        const isImage = Boolean(a.isImage);
+        const isVideo = !isImage && Boolean(a.isVideo || AG.isVideoPath?.(name));
+        return {
+          path: a.path,
+          name,
+          isImage,
+          isVideo,
+          size: Number(a.size) || 0,
+          previewUrl: (isImage || isVideo) ? AG.toLocalFileUrl(a.path) : null
+        };
+      });
   }
 
   function loadPersistedDrafts() {
@@ -578,6 +588,18 @@
             <button data-remove-attach="${idx}" title="移除">&times;</button>
           </div>`;
         }
+        if (item.isVideo || AG.isVideoPath?.(item.name || item.path)) {
+          return `<div class="attach-chip attach-chip-video" title="点击播放视频：${AG.escapeHtml(item.path)}">
+            <span class="attach-video-thumb" data-attach-preview="${idx}">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+            </span>
+            <div class="attach-img-meta" data-attach-preview="${idx}">
+              <span class="attach-name">${AG.escapeHtml(item.name)}</span>
+              <span class="attach-size">${item.size ? `视频 · ${AG.formatFileSize(item.size)}` : '视频文件'}</span>
+            </div>
+            <button data-remove-attach="${idx}" title="移除">&times;</button>
+          </div>`;
+        }
         return `<div class="attach-chip" title="${AG.escapeHtml(item.path)}">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
           <span class="attach-name">${AG.escapeHtml(item.name)}</span>
@@ -589,16 +611,21 @@
 
   AG.addAttachmentPaths = function addAttachmentPaths(paths) {
     let added = 0;
-    for (const fp of paths) {
+    for (const entry of paths) {
+      const fp = typeof entry === 'string' ? entry : entry?.path;
+      const size = typeof entry === 'object' && entry ? Number(entry.size) || 0 : 0;
       if (!fp) continue;
       if (AG.state.attachedFiles.some((a) => a.path === fp)) continue;
       const name = fp.split(/[\\/]/).pop() || fp;
       const isImage = /\.(png|jpe?g|gif|webp|bmp)$/i.test(name);
+      const isVideo = !isImage && Boolean(AG.isVideoPath?.(name));
       AG.state.attachedFiles.push({
         path: fp,
         name,
         isImage,
-        previewUrl: isImage ? AG.toLocalFileUrl(fp) : null
+        isVideo,
+        size,
+        previewUrl: (isImage || isVideo) ? AG.toLocalFileUrl(fp) : null
       });
       added++;
     }
@@ -957,7 +984,11 @@
         AG.refreshAccountsState?.(true);
       }
       if (force && res && res.authRequired && typeof AG.promptReconnectConfirm === 'function') {
-        AG.promptReconnectConfirm({ error: res.error || '' });
+        AG.promptReconnectConfirm({
+          error: res.error || '',
+          reason: res.reason || '',
+          validationUrl: res.validationUrl || ''
+        });
       }
     } catch (err) {
       AG.state.quota = { ok: false, error: err?.message || '查询失败' };

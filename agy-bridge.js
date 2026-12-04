@@ -928,6 +928,7 @@ function listConversationArtifacts(conversationId) {
             ext,
             isMarkdown: ext === '.md' || ext === '.markdown',
             isImage: /\.(png|jpe?g|gif|webp|svg)$/i.test(ext),
+            isVideo: /\.(mp4|webm|mov|m4v|mkv|avi|ogv|flv|wmv|3gp|mpe?g)$/i.test(ext),
             size: stat.size,
             updatedAt: stat.mtimeMs
           });
@@ -1071,8 +1072,22 @@ function readFilePreview(filePath, maxBytesOrOpts = 64000, extraOpts = {}) {
       return {
         ok: true,
         isImage: true,
+        isVideo: false,
         filePath: safePath,
         name: path.basename(safePath),
+        size: stat.size,
+        previewUrl: `file:///${safePath.replace(/\\/g, '/')}`
+      };
+    }
+    const isVideo = /\.(mp4|webm|mov|m4v|mkv|avi|ogv|flv|wmv|3gp|mpe?g)$/i.test(ext);
+    if (isVideo) {
+      return {
+        ok: true,
+        isImage: false,
+        isVideo: true,
+        filePath: safePath,
+        name: path.basename(safePath),
+        ext,
         size: stat.size,
         previewUrl: `file:///${safePath.replace(/\\/g, '/')}`
       };
@@ -2952,14 +2967,16 @@ class AgyRunner {
         try { child.stdin.end(); } catch {}
       }
       if (typeof callbacks.onAuthPrompt !== 'function') return;
-      const key = `${sig.authUrl}|${sig.needsCode ? 1 : 0}|${sig.isAuthError ? 1 : 0}`;
+      const key = `${sig.authUrl}|${sig.validationUrl}|${sig.needsCode ? 1 : 0}|${sig.isValidationRequired ? 1 : 0}|${sig.isAuthError ? 1 : 0}`;
       if (key === lastAuthSig) return;
       lastAuthSig = key;
       try {
         callbacks.onAuthPrompt({
           runId,
           authUrl: sig.authUrl,
+          validationUrl: sig.validationUrl,
           needsCode: sig.needsCode,
+          isValidationRequired: sig.isValidationRequired,
           isAuthError: sig.isAuthError || isErr,
           excerpt: sig.excerpt
         });
@@ -3083,23 +3100,43 @@ function stripAnsi(str) {
 function detectAuthSignal(rawText) {
   const clean = stripAnsi(rawText).trim();
   if (!clean) {
-    return { matched: false, authUrl: '', needsCode: false, isAuthError: false, excerpt: '' };
+    return {
+      matched: false,
+      authUrl: '',
+      validationUrl: '',
+      needsCode: false,
+      isValidationRequired: false,
+      isAuthError: false,
+      excerpt: ''
+    };
   }
   const urlMatch = clean.match(/https:\/\/(?:accounts\.google\.com\/o\/oauth2[^\s"'<>]+|antigravity\.google\/[^\s"'<>]*auth[^\s"'<>]*)/i);
   const authUrl = urlMatch ? urlMatch[0].replace(/[),.;]+$/, '') : '';
+  const valUrlMatch = clean.match(/https:\/\/accounts\.google\.com\/(?:v3\/signin\/continue|signin\/continue|AccountChooser)[^\s"'<>]+/i);
+  const validationUrl = valUrlMatch ? valUrlMatch[0].replace(/[),.;]+$/, '') : '';
+  const isValidationRequired = Boolean(
+    validationUrl ||
+      /(?:validation_required|validation_url|verify\s+your\s+account|eligibility\s+check\s+failed|not\s+eligible\s+for\s+antigravity|further\s+action\s+is\s+required)/i.test(
+        clean
+      )
+  );
   const needsCode = /(?:paste\s+(?:the\s+|this\s+)?(?:authorization\s+)?code|enter\s+(?:the\s+|your\s+)?(?:authorization\s+|verification\s+)?code|authorization\s+code|请将此代码粘贴|粘贴.*(?:授权码|代码)|完成身份认证|open.*browser.*sign\s*in)/i.test(
     clean
   );
-  const isAuthError = /(?:invalid_grant|unauthenticated|unauthorized|token\s*(?:has\s*)?(?:expired|revoked|invalid)|not\s+logged\s+in|login\s+required|sign\s*in\s+required|re-?authenticate|authentication\s+(?:failed|required|expired)|HTTP\s*401\b|\bstatus\s*[:=]?\s*401\b)/i.test(
-    clean
-  );
-  const matched = Boolean(authUrl || needsCode || isAuthError);
+  const isAuthError =
+    isValidationRequired ||
+    /(?:invalid_grant|unauthenticated|unauthorized|token\s*(?:has\s*)?(?:expired|revoked|invalid)|not\s+logged\s+in|login\s+required|sign\s*in\s+required|re-?authenticate|authentication\s+(?:failed|required|expired)|HTTP\s*401\b|\bstatus\s*[:=]?\s*401\b)/i.test(
+      clean
+    );
+  const matched = Boolean(authUrl || validationUrl || needsCode || isValidationRequired || isAuthError);
   return {
     matched,
     authUrl,
+    validationUrl,
     needsCode,
+    isValidationRequired,
     isAuthError,
-    excerpt: clean.slice(0, 280)
+    excerpt: clean.slice(0, 320)
   };
 }
 

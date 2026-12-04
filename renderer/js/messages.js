@@ -512,15 +512,28 @@
     return `<div class="msg-user-attachments">
       ${msg.attachments
         .map((a) => {
+          const displayName = a.name || a.path.split(/[\\/]/).pop();
           if (a.isImage && a.previewUrl) {
-            return `<div class="msg-attach-img" data-lightbox-src="${AG.escapeHtml(a.previewUrl)}" data-lightbox-path="${AG.escapeHtml(a.path)}" data-lightbox-name="${AG.escapeHtml(a.name)}" title="点击放大预览：${AG.escapeHtml(a.name)}">
-              <img src="${AG.escapeHtml(a.previewUrl)}" alt="${AG.escapeHtml(a.name)}" />
-              <span>${AG.escapeHtml(a.name)}</span>
+            return `<div class="msg-attach-img" data-lightbox-src="${AG.escapeHtml(a.previewUrl)}" data-lightbox-type="image" data-lightbox-path="${AG.escapeHtml(a.path)}" data-lightbox-name="${AG.escapeHtml(displayName)}" title="点击放大预览：${AG.escapeHtml(displayName)}">
+              <img src="${AG.escapeHtml(a.previewUrl)}" alt="${AG.escapeHtml(displayName)}" />
+              <span>${AG.escapeHtml(displayName)}</span>
             </div>`;
+          }
+          const isVideo = Boolean(a.isVideo || AG.isVideoPath?.(a.name || a.path));
+          if (isVideo && a.path) {
+            const videoUrl = a.previewUrl || AG.toLocalFileUrl?.(a.path) || '';
+            const sizeMeta = a.size ? ` · ${AG.formatFileSize(a.size)}` : '';
+            return `<button type="button" class="msg-attach-video" data-lightbox-src="${AG.escapeHtml(videoUrl)}" data-lightbox-type="video" data-lightbox-path="${AG.escapeHtml(a.path)}" data-lightbox-name="${AG.escapeHtml(displayName)}" title="点击播放视频：${AG.escapeHtml(a.path)}">
+              <span class="msg-attach-video-badge"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>
+              <span class="msg-attach-video-meta">
+                <span class="msg-attach-video-name">${AG.escapeHtml(displayName)}</span>
+                <span class="msg-attach-video-sub">视频${AG.escapeHtml(sizeMeta)} · 点击播放</span>
+              </span>
+            </button>`;
           }
           return `<button class="msg-attach-file" data-preview-path="${AG.escapeHtml(a.path)}" title="点击预览文件：${AG.escapeHtml(a.path)}">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-            <span>${AG.escapeHtml(a.name || a.path.split(/[\\/]/).pop())}</span>
+            <span>${AG.escapeHtml(displayName)}</span>
           </button>`;
         })
         .join('')}
@@ -663,8 +676,18 @@
   function buildErrorBoxHtml(errorText, msgIdx, msg = null) {
     if (!errorText) return '';
     const isAuthErr = Boolean(msg?.authError || (typeof AG.isAuthErrorText === 'function' && AG.isAuthErrorText(errorText)));
+    const isValidation = Boolean(
+      msg?.authReason === 'validation_required' ||
+      msg?.authValidationUrl ||
+      /validation_required|validation_url|verify\s+your\s+account|安全验证|eligibility\s+check\s+failed|accounts\.google\.com\/v3\/signin\/continue/i.test(errorText)
+    );
+    const reauthLabel = isValidation ? '🌐 网页验证' : '🌐 网页重登';
+    const reauthTitle = isValidation
+      ? '在浏览器打开 Google 安全验证页，验证通过后自动刷新状态'
+      : '在浏览器重新登录当前账号，登录完成后自动刷新状态';
     const authActions = isAuthErr
-      ? `<button class="msg-auth-btn" data-auth-reconnect-msg="${msgIdx}" title="打开账号管理重新登录或切换账号">🔑 重登 / 切号</button>`
+      ? `<button class="msg-auth-btn" data-auth-reauth-web="${msgIdx}" title="${reauthTitle}">${reauthLabel}</button>
+        <button class="msg-auth-switch-btn" data-auth-switch-msg="${msgIdx}" title="打开账号管理切换其他账号或粘贴 RT">🔁 切换账号</button>`
       : '';
     return `<div class="msg-error">
       <div class="msg-error-text">${AG.escapeHtml(errorText)}</div>

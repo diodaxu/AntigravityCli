@@ -967,6 +967,7 @@ class StorageManager {
     const ext = path.extname(baseRaw).slice(0, 16);
     const stem = path.basename(baseRaw, ext).replace(/\s+/g, '_').slice(0, 48) || 'upload';
     const isImage = /^\.(png|jpe?g|gif|webp|bmp)$/i.test(ext);
+    const isVideo = /^\.(mp4|webm|mov|m4v|mkv|avi|ogv|flv|wmv|3gp|mpe?g)$/i.test(ext);
     const storedName = `${stem}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}${ext}`;
     const targetDir = isImage ? this.imagesDir : this.uploadsDir;
     const filePath = path.join(targetDir, storedName);
@@ -976,7 +977,8 @@ class StorageManager {
       name: baseRaw || storedName,
       storedName,
       size: buffer.length,
-      isImage
+      isImage,
+      isVideo
     };
   }
 

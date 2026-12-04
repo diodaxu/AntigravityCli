@@ -452,7 +452,7 @@
           <button class="insp-mini-btn" data-tree-mention="${AG.escapeHtml(it.relPath)}" title="插入 @${AG.escapeHtml(it.relPath)} 到输入框">@</button>
         </div>`);
       } else {
-        const badge = it.isImage ? '图' : (it.ext ? it.ext.replace(/^\./, '').slice(0, 3).toUpperCase() : '文');
+        const badge = it.isImage ? '图' : (AG.isVideoPath?.(it.name || it.fullPath) ? '视' : (it.ext ? it.ext.replace(/^\./, '').slice(0, 3).toUpperCase() : '文'));
         rows.push(`<div class="insp-file-row" data-insp-preview="${AG.escapeHtml(it.fullPath)}" tabindex="0" role="button" title="点击预览：${AG.escapeHtml(it.relPath)}">
           <span class="file-status-badge st-art">${AG.escapeHtml(badge)}</span>
           <div class="insp-file-info">
@@ -626,7 +626,7 @@
         ? artifacts
             .map(
               (a) => `<div class="insp-file-row" data-insp-preview="${AG.escapeHtml(a.fullPath)}" tabindex="0" role="button" title="点击预览：${AG.escapeHtml(a.relPath)}">
-                <span class="file-status-badge st-art">${a.isImage ? '图' : a.isMarkdown ? 'MD' : '文'}</span>
+                <span class="file-status-badge st-art">${a.isImage ? '图' : a.isVideo ? '视' : a.isMarkdown ? 'MD' : '文'}</span>
                 <div class="insp-file-info">
                   <div class="insp-file-name">${AG.escapeHtml(a.name)}</div>
                   <div class="insp-file-path">${AG.formatFileSize(a.size)} · ${AG.formatTimeAgo(a.updatedAt)}</div>
@@ -1509,7 +1509,11 @@
       return;
     }
     if (res.isImage) {
-      AG.openLightbox(AG.toLocalFileUrl ? AG.toLocalFileUrl(res.filePath) : res.previewUrl, res.filePath, res.name);
+      AG.openLightbox(AG.toLocalFileUrl ? AG.toLocalFileUrl(res.filePath) : res.previewUrl, res.filePath, res.name, { mediaType: 'image' });
+      return;
+    }
+    if (res.isVideo) {
+      AG.openLightbox(AG.toLocalFileUrl ? AG.toLocalFileUrl(res.filePath) : res.previewUrl, res.filePath, res.name, { mediaType: 'video' });
       return;
     }
     const wasOpen = AG.els.previewModal.style.display === 'flex';
@@ -1610,8 +1614,8 @@
     if (typeof AG.onModalClosed === 'function') AG.onModalClosed(AG.els.previewModal);
   };
 
-  // Image Lightbox (with wheel zoom + drag pan)
-  let lbZoom = { scale: 1, tx: 0, ty: 0, bound: false };
+  // Image & Video Lightbox (with wheel zoom + drag pan for images, native HTML5 controls for videos)
+  let lbZoom = { scale: 1, tx: 0, ty: 0, bound: false, mode: 'image' };
 
   function applyLightboxTransform() {
     const img = AG.els.lightboxImg;
@@ -1637,6 +1641,7 @@
     lbZoom.bound = true;
 
     const setScale = (next) => {
+      if (lbZoom.mode !== 'image') return;
       lbZoom.scale = Math.max(0.25, Math.min(5, next));
       if (lbZoom.scale <= 1.01) {
         lbZoom.tx = 0;
@@ -1647,7 +1652,7 @@
 
     modal.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-lb-zoom]');
-      if (!btn) return;
+      if (!btn || lbZoom.mode !== 'image') return;
       e.stopPropagation();
       const act = btn.dataset.lbZoom;
       if (act === 'in') setScale(lbZoom.scale * 1.25);
@@ -1658,7 +1663,7 @@
     stage.addEventListener(
       'wheel',
       (e) => {
-        if (modal.style.display !== 'flex') return;
+        if (modal.style.display !== 'flex' || lbZoom.mode !== 'image') return;
         e.preventDefault();
         setScale(lbZoom.scale * (e.deltaY < 0 ? 1.14 : 1 / 1.14));
       },
@@ -1666,7 +1671,7 @@
     );
 
     stage.addEventListener('dblclick', (e) => {
-      if (e.target !== AG.els.lightboxImg) return;
+      if (lbZoom.mode !== 'image' || e.target !== AG.els.lightboxImg) return;
       if (Math.abs(lbZoom.scale - 1) < 0.08) setScale(2);
       else resetLightboxTransform();
     });
@@ -1677,7 +1682,7 @@
     let btx = 0;
     let bty = 0;
     stage.addEventListener('mousedown', (e) => {
-      if (e.button !== 0 || e.target !== AG.els.lightboxImg) return;
+      if (lbZoom.mode !== 'image' || e.button !== 0 || e.target !== AG.els.lightboxImg) return;
       e.preventDefault();
       dragging = true;
       sx = e.clientX;
@@ -1697,14 +1702,51 @@
       dragging = false;
       stage.classList.remove('is-dragging');
     });
+
+    AG.els.lightboxVideo?.addEventListener('error', () => {
+      if (lbZoom.mode !== 'video' || !AG.els.lightboxVideo?.getAttribute('src')) return;
+      AG.els.lightboxVideo.style.display = 'none';
+      if (AG.els.lightboxVideoFallback) AG.els.lightboxVideoFallback.style.display = 'flex';
+    });
   }
 
-  AG.openLightbox = function openLightbox(src, filePath, caption) {
+  AG.openLightbox = function openLightbox(src, filePath, caption, opts = {}) {
     ensureLightboxZoomBindings();
+    const isVideo = opts?.mediaType === 'video' || (opts?.mediaType !== 'image' && AG.isVideoPath?.(filePath || caption || src));
+    lbZoom.mode = isVideo ? 'video' : 'image';
     AG.state.lightboxFilePath = filePath || '';
-    AG.els.lightboxImg.src = src;
-    AG.els.lightboxCaption.textContent = caption || '图片预览';
+    AG.els.lightboxCaption.textContent = caption || (isVideo ? '视频预览' : '图片预览');
     AG.els.btnLightboxReveal.style.display = filePath ? 'inline-flex' : 'none';
+    if (AG.els.btnLightboxOpen) {
+      AG.els.btnLightboxOpen.style.display = isVideo && filePath ? 'inline-flex' : 'none';
+    }
+    if (AG.els.lightboxZoomControls) {
+      AG.els.lightboxZoomControls.style.display = isVideo ? 'none' : 'inline-flex';
+    }
+    if (AG.els.lightboxVideoFallback) {
+      AG.els.lightboxVideoFallback.style.display = 'none';
+    }
+
+    const vid = AG.els.lightboxVideo;
+    if (isVideo) {
+      AG.els.lightboxImg.style.display = 'none';
+      AG.els.lightboxImg.src = '';
+      if (vid) {
+        vid.style.display = 'block';
+        vid.src = src;
+        try { vid.load(); } catch {}
+      }
+    } else {
+      if (vid) {
+        try { vid.pause(); } catch {}
+        vid.removeAttribute('src');
+        try { vid.load(); } catch {}
+        vid.style.display = 'none';
+      }
+      AG.els.lightboxImg.style.display = 'block';
+      AG.els.lightboxImg.src = src;
+    }
+
     resetLightboxTransform();
     AG.els.lightboxModal.style.display = 'flex';
     if (typeof AG.onModalOpened === 'function') AG.onModalOpened(AG.els.lightboxModal);
@@ -1713,7 +1755,18 @@
   AG.closeLightbox = function closeLightbox() {
     AG.els.lightboxModal.style.display = 'none';
     AG.els.lightboxImg.src = '';
+    const vid = AG.els.lightboxVideo;
+    if (vid) {
+      try { vid.pause(); } catch {}
+      vid.removeAttribute('src');
+      try { vid.load(); } catch {}
+      vid.style.display = 'none';
+    }
+    if (AG.els.lightboxVideoFallback) {
+      AG.els.lightboxVideoFallback.style.display = 'none';
+    }
     AG.state.lightboxFilePath = '';
+    lbZoom.mode = 'image';
     resetLightboxTransform();
     if (typeof AG.onModalClosed === 'function') AG.onModalClosed(AG.els.lightboxModal);
   };

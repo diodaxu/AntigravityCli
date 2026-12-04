@@ -2218,7 +2218,15 @@ class MobileBridgeServer {
     if (am && typeof am.isSwappingCredentials === 'function' && am.isSwappingCredentials()) {
       return { ok: false, busy: true, error: '电脑端正在切换账号或刷新账号额度，请稍候几秒后再发送' };
     }
-    const authCheck = await am.ensureActiveAuthReady().catch(() => ({ ok: true }));
+    const authCheck = await am.ensureActiveAuthReady({ probeValidation: true }).catch(() => ({ ok: true }));
+    if (authCheck && authCheck.ok && authCheck.recovered && authCheck.state) {
+      this.broadcastWs({ event: 'accounts:updated', state: authCheck.state });
+      if (authCheck.quota?.ok) {
+        this._cachedQuota = authCheck.quota;
+        this.broadcastWs({ event: 'quota:updated', quota: authCheck.quota });
+      }
+      this.onDesktopSync({ type: 'mobile:accounts-changed', state: authCheck.state, quota: authCheck.quota || null });
+    }
     if (authCheck && !authCheck.ok && authCheck.authRequired) {
       if (authCheck.state) {
         this.broadcastWs({ event: 'accounts:updated', state: authCheck.state });
@@ -2313,11 +2321,12 @@ class MobileBridgeServer {
 
     let finalPrompt = effectivePrompt;
     if (attachments.length > 0) {
-      const refLines = attachments.map((a) =>
-        a.isImage
-          ? `- [图片文件，可用 read_file 查看] ${a.path}`
-          : `- [上传文件，可用 read_file 查看] ${a.path}`
-      );
+      const refLines = attachments.map((a) => {
+        if (a.isImage) return `- [图片文件，可用 read_file 查看] ${a.path}`;
+        const isVideo = Boolean(a.isVideo) || /\.(mp4|webm|mov|m4v|mkv|avi|ogv|flv|wmv|3gp|mpe?g)$/i.test(a.path || a.name || '');
+        if (isVideo) return `- [视频文件，可用 read_file 查看] ${a.path}`;
+        return `- [上传文件，可用 read_file 查看] ${a.path}`;
+      });
       finalPrompt = `${effectivePrompt ? `${effectivePrompt}\n\n` : ''}参考文件：\n${refLines.join('\n')}`;
     }
 
@@ -2452,7 +2461,10 @@ class MobileBridgeServer {
         },
         onAuthPrompt: (info) => {
           if (!this._isRunStillOwned(conv.id, runId, conv.conversationId)) return;
-          const st = am.markAuthRequired(info?.excerpt || '账号登录已失效，请重新登录或切换账号');
+          const st = am.markAuthRequired(info?.excerpt || '账号登录已失效，请重新登录或切换账号', null, {
+            validationUrl: info?.validationUrl || '',
+            isValidationRequired: Boolean(info?.isValidationRequired)
+          });
           this.broadcastWs({ event: 'accounts:updated', state: st });
           this.onDesktopSync({ type: 'mobile:accounts-changed', state: st, quota: null });
         },
@@ -3268,7 +3280,8 @@ class MobileBridgeServer {
           path: saved.filePath,
           name: saved.name,
           size: saved.size,
-          isImage: saved.isImage
+          isImage: saved.isImage,
+          isVideo: Boolean(saved.isVideo)
         }
       });
     }
@@ -3745,7 +3758,11 @@ class MobileBridgeServer {
       if (am && typeof am.isSwappingCredentials === 'function' && am.isSwappingCredentials()) {
         return this._sendJson(res, 409, { ok: false, busy: true, error: '电脑端正在切换账号或刷新账号额度，请稍候几秒后再发送' });
       }
-      const authCheck = await am.ensureActiveAuthReady().catch(() => ({ ok: true }));
+      const authCheck = await am.ensureActiveAuthReady({ probeValidation: true }).catch(() => ({ ok: true }));
+      if (authCheck && authCheck.ok && authCheck.recovered && authCheck.state) {
+        this.broadcastWs({ event: 'accounts:updated', state: authCheck.state });
+        this.onDesktopSync({ type: 'mobile:accounts-changed', state: authCheck.state, quota: authCheck.quota || null });
+      }
       if (authCheck && !authCheck.ok && authCheck.authRequired) {
         return this._sendJson(res, 401, {
           ok: false,

@@ -396,9 +396,13 @@
   async function dispatchPromptForConv(conv, trimmed, attachments, snapOpts = {}) {
     let finalPrompt = trimmed;
     if (attachments.length > 0) {
-      const refLines = attachments.map((a) =>
-        a.isImage ? `- [图片文件，可用 read_file 查看] ${a.path}` : `- ${a.path}`
-      );
+      const refLines = attachments.map((a) => {
+        if (a.isImage) return `- [图片文件，可用 read_file 查看] ${a.path}`;
+        if (a.isVideo || AG.isVideoPath?.(a.name || a.path)) {
+          return `- [视频文件，可用 read_file 查看] ${a.path}`;
+        }
+        return `- ${a.path}`;
+      });
       finalPrompt = `${trimmed ? `${trimmed}\n\n` : ''}参考文件：\n${refLines.join('\n')}`;
     }
 
@@ -437,13 +441,18 @@
       rawText,
       displayText: displayText || '',
       wasOrchWrapped,
-      attachments: attachments.map((a) => ({
-        path: a.path,
-        name: a.name,
-        isImage: Boolean(a.isImage),
-        previewUrl: a.isImage ? (a.previewUrl || AG.toLocalFileUrl(a.path)) : null,
-        size: a.size || 0
-      })),
+      attachments: attachments.map((a) => {
+        const isImage = Boolean(a.isImage);
+        const isVideo = !isImage && Boolean(a.isVideo || AG.isVideoPath?.(a.name || a.path));
+        return {
+          path: a.path,
+          name: a.name,
+          isImage,
+          isVideo,
+          previewUrl: (isImage || isVideo) ? (a.previewUrl || AG.toLocalFileUrl(a.path)) : null,
+          size: a.size || 0
+        };
+      }),
       timestamp: Date.now()
     });
 
@@ -537,6 +546,8 @@
       assistantMsg.error = sendRes.error || '发送请求失败';
       if (sendRes.authRequired) {
         assistantMsg.authError = true;
+        assistantMsg.authReason = sendRes.reason || '';
+        assistantMsg.authValidationUrl = sendRes.validationUrl || '';
         if (sendRes.state) {
           AG.state.accountsState = sendRes.state;
           AG.renderAccountCard?.();
@@ -550,7 +561,11 @@
       AG.renderConversationList();
       await persistConversation(conv);
       if (sendRes.authRequired && typeof AG.promptReconnectConfirm === 'function') {
-        AG.promptReconnectConfirm({ error: sendRes.error || '' });
+        AG.promptReconnectConfirm({
+          error: sendRes.error || '',
+          reason: sendRes.reason || '',
+          validationUrl: sendRes.validationUrl || ''
+        });
       }
     }
   }
@@ -1394,6 +1409,12 @@
     } else if (type === 'auth-prompt' && payload?.info) {
       const info = payload.info;
       msg.authError = true;
+      if (info.isValidationRequired || info.validationUrl) {
+        msg.authReason = 'validation_required';
+      }
+      if (info.validationUrl) {
+        msg.authValidationUrl = info.validationUrl;
+      }
       msg.statusText = '检测到账号登录已失效，已阻止自动弹网页，等待确认…';
       if (payload.state && payload.state.ok) {
         AG.state.accountsState = payload.state;
@@ -1403,7 +1424,9 @@
       if (!runCtx._authPromptShown && typeof AG.promptReconnectConfirm === 'function') {
         runCtx._authPromptShown = true;
         AG.promptReconnectConfirm({
-          error: info.excerpt || '当前账号认证已失效，需要重新登录或切换账号'
+          error: info.excerpt || '当前账号认证已失效，需要重新登录或切换账号',
+          reason: info.isValidationRequired || info.validationUrl ? 'validation_required' : 'expired',
+          validationUrl: info.validationUrl || ''
         });
       }
     } else if (type === 'stderr' && text) {
@@ -1444,7 +1467,11 @@
         AG.refreshAccountsState?.(true);
         if (!runCtx._authPromptShown && AG.state.activeConv?.id === convId && typeof AG.promptReconnectConfirm === 'function') {
           runCtx._authPromptShown = true;
-          AG.promptReconnectConfirm({ error: msg.error });
+          AG.promptReconnectConfirm({
+            error: msg.error,
+            reason: msg.authReason || '',
+            validationUrl: msg.authValidationUrl || ''
+          });
         }
       }
 
@@ -2941,7 +2968,12 @@
       const lightboxEl = e.target.closest('[data-lightbox-src]');
       if (lightboxEl) {
         e.stopPropagation();
-        AG.openLightbox(lightboxEl.dataset.lightboxSrc, lightboxEl.dataset.lightboxPath, lightboxEl.dataset.lightboxName);
+        AG.openLightbox(
+          lightboxEl.dataset.lightboxSrc,
+          lightboxEl.dataset.lightboxPath,
+          lightboxEl.dataset.lightboxName,
+          { mediaType: lightboxEl.dataset.lightboxType || '' }
+        );
         return;
       }
 
@@ -3098,8 +3130,19 @@
         return;
       }
 
-      const authReconnectBtn = e.target.closest('[data-auth-reconnect-msg]');
-      if (authReconnectBtn) {
+      const authReauthBtn = e.target.closest('[data-auth-reauth-web]');
+      if (authReauthBtn) {
+        const idx = Number(authReauthBtn.dataset.authReauthWeb);
+        const msg = AG.state.activeConv?.messages?.[idx] || null;
+        AG.reauthCurrentAccountInBrowser?.({
+          validationUrl: msg?.authValidationUrl || '',
+          reason: msg?.authReason || ''
+        });
+        return;
+      }
+
+      const authSwitchBtn = e.target.closest('[data-auth-switch-msg]');
+      if (authSwitchBtn) {
         AG.openAccountsModal?.(AG.pickReconnectAccountsTab?.() || 'list');
         return;
       }
@@ -3489,7 +3532,9 @@
       if (previewEl) {
         const item = AG.state.attachedFiles[Number(previewEl.dataset.attachPreview)];
         if (item?.isImage && item.previewUrl) {
-          AG.openLightbox(item.previewUrl, item.path, item.name);
+          AG.openLightbox(item.previewUrl, item.path, item.name, { mediaType: 'image' });
+        } else if ((item?.isVideo || AG.isVideoPath?.(item?.name || item?.path)) && (item?.previewUrl || item?.path)) {
+          AG.openLightbox(item.previewUrl || AG.toLocalFileUrl(item.path), item.path, item.name, { mediaType: 'video' });
         }
       }
     });
@@ -3519,8 +3564,13 @@
       if (!isFileDrag(e)) return;
       e.preventDefault();
       const files = Array.from(e.dataTransfer?.files || []);
-      const paths = files.map((f) => (AG.api.getFilePath ? AG.api.getFilePath(f) : f.path)).filter(Boolean);
-      AG.addAttachmentPaths(paths);
+      const items = files
+        .map((f) => {
+          const fp = AG.api.getFilePath ? AG.api.getFilePath(f) : f.path;
+          return fp ? { path: fp, size: Number(f.size) || 0 } : null;
+        })
+        .filter(Boolean);
+      AG.addAttachmentPaths(items);
       AG.updateContextMeter();
     });
     window.addEventListener('dragend', () => {
@@ -3607,7 +3657,12 @@
       const lbEl = e.target.closest('[data-lightbox-src]');
       if (lbEl) {
         e.stopPropagation();
-        AG.openLightbox(lbEl.dataset.lightboxSrc, lbEl.dataset.lightboxPath || '', lbEl.dataset.lightboxName || '图片预览');
+        AG.openLightbox(
+          lbEl.dataset.lightboxSrc,
+          lbEl.dataset.lightboxPath || '',
+          lbEl.dataset.lightboxName || '媒体预览',
+          { mediaType: lbEl.dataset.lightboxType || '' }
+        );
         return;
       }
       const revBtn = e.target.closest('[data-reveal-path]');
@@ -3627,6 +3682,12 @@
     AG.els.btnCloseLightbox.addEventListener('click', AG.closeLightbox);
     AG.els.btnLightboxReveal.addEventListener('click', () => {
       if (AG.state.lightboxFilePath) AG.api.showInFolder(AG.state.lightboxFilePath);
+    });
+    AG.els.btnLightboxOpen?.addEventListener('click', () => {
+      if (AG.state.lightboxFilePath) AG.api.openFile?.(AG.state.lightboxFilePath);
+    });
+    AG.els.btnLightboxFallbackOpen?.addEventListener('click', () => {
+      if (AG.state.lightboxFilePath) AG.api.openFile?.(AG.state.lightboxFilePath);
     });
     AG.els.lightboxModal.addEventListener('click', (e) => {
       if (e.target === AG.els.lightboxModal) AG.closeLightbox();
@@ -3682,6 +3743,7 @@
     // Confirm modal
     AG.els.btnCloseConfirm.addEventListener('click', () => AG.closeConfirm(false));
     AG.els.btnConfirmCancel.addEventListener('click', () => AG.closeConfirm(false));
+    AG.els.btnConfirmAlt?.addEventListener('click', () => AG.closeConfirm('secondary'));
     AG.els.btnConfirmOk.addEventListener('click', () => AG.closeConfirm(true));
     AG.els.confirmModal.addEventListener('click', (e) => {
       if (e.target === AG.els.confirmModal) AG.closeConfirm(false);

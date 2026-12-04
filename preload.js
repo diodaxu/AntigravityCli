@@ -70,6 +70,13 @@ contextBridge.exposeInMainWorld('antigravityAPI', {
   exportAccountsBackup: () => ipcRenderer.invoke('accounts:export'),
   importAccountsFile: () => ipcRenderer.invoke('accounts:import-file'),
   launchOAuthLogin: (opts) => ipcRenderer.invoke('accounts:launch-oauth', opts),
+  reauthInBrowser: (opts) => ipcRenderer.invoke('accounts:reauth-web', opts),
+  verifyActiveAuth: () => ipcRenderer.invoke('accounts:verify-auth'),
+  onAccountsAuthRecovered: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('accounts:auth-recovered', listener);
+    return () => ipcRenderer.removeListener('accounts:auth-recovered', listener);
+  },
 
   // Workbench Inspector (Git, Artifacts, Orchestration, File Preview)
   getGitStatus: (cwd) => ipcRenderer.invoke('git:status', cwd),

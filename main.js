@@ -46,6 +46,7 @@ const { AccountManager, isAuthFailureText } = require('./account-manager');
 let mainWindow = null;
 let tray = null;
 let isQuitting = false;
+let authRecoveryWatcher = null;
 let quitConfirmed = false;
 let trayHintShown = false;
 const runner = new AgyRunner();
@@ -575,6 +576,11 @@ function createWindow(startHidden = false) {
   mainWindow.on('unmaximize', () => {
     mainWindow?.webContents.send('window:state', { maximized: false });
   });
+  mainWindow.on('focus', () => {
+    if (authRecoveryWatcher) {
+      runAuthRecoveryCheck('focus').catch(() => {});
+    }
+  });
 
   mainWindow.on('resize', () => {
     if (!mainWindow || mainWindow.isMaximized() || mainWindow.isMinimized()) return;
@@ -856,6 +862,90 @@ function broadcastAccountsStateToMobile(state, quota = null) {
   }
 }
 
+function stopAuthRecoveryWatcher() {
+  if (!authRecoveryWatcher) return;
+  if (authRecoveryWatcher.timer) {
+    clearInterval(authRecoveryWatcher.timer);
+  }
+  authRecoveryWatcher = null;
+}
+
+function notifyAuthRecovered({ state = null, quota = null, mode = 'validation' } = {}) {
+  stopAuthRecoveryWatcher();
+  refreshCliMetadataAsync(storage.getSettings().customAgyPath).catch(() => {});
+  broadcastAccountsStateToMobile(state, quota);
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('accounts:auth-recovered', {
+        ok: true,
+        mode,
+        state,
+        quota
+      });
+    }
+  } catch {}
+}
+
+async function runAuthRecoveryCheck(trigger = 'poll') {
+  const watcher = authRecoveryWatcher;
+  if (!watcher || watcher.inFlight) return { ok: false, skipped: true };
+  if (Date.now() > watcher.expiresAt) {
+    stopAuthRecoveryWatcher();
+    return { ok: false, expired: true };
+  }
+  if (trigger !== 'manual' && Date.now() - watcher.lastProbeAt < 1800) {
+    return { ok: false, debounced: true };
+  }
+  watcher.inFlight = true;
+  watcher.lastProbeAt = Date.now();
+  try {
+    const am = getAccountManager();
+    if (watcher.mode === 'oauth') {
+      const cred = await am.readActiveCredential();
+      const curKey = am._credKey(cred);
+      if (!curKey || (watcher.baselineCredKey && curKey === watcher.baselineCredKey)) {
+        return { ok: false, pending: true };
+      }
+      const probeRes = await am.probeActiveAuthRecovery({ forceKeyring: false, syncVault: true });
+      if (probeRes.ok) {
+        notifyAuthRecovered({ state: probeRes.state, quota: probeRes.quota, mode: 'oauth' });
+        return { ok: true, recovered: true, state: probeRes.state, quota: probeRes.quota };
+      }
+      return probeRes;
+    }
+
+    const probeRes = await am.probeActiveAuthRecovery({ forceKeyring: true, syncVault: true });
+    if (probeRes.ok) {
+      notifyAuthRecovered({ state: probeRes.state, quota: probeRes.quota, mode: 'validation' });
+      return { ok: true, recovered: true, state: probeRes.state, quota: probeRes.quota };
+    }
+    return probeRes;
+  } catch {
+    return { ok: false };
+  } finally {
+    if (authRecoveryWatcher === watcher) {
+      watcher.inFlight = false;
+    }
+  }
+}
+
+function startAuthRecoveryWatcher({ mode = 'validation', baselineCredKey = '', durationMs = 180_000 } = {}) {
+  stopAuthRecoveryWatcher();
+  const watcher = {
+    mode,
+    baselineCredKey,
+    expiresAt: Date.now() + durationMs,
+    inFlight: false,
+    lastProbeAt: Date.now(),
+    timer: null
+  };
+  watcher.timer = setInterval(() => {
+    runAuthRecoveryCheck('poll').catch(() => {});
+  }, 4000);
+  if (typeof watcher.timer.unref === 'function') watcher.timer.unref();
+  authRecoveryWatcher = watcher;
+}
+
 // Account switching & Refresh Token (RT) login IPC
 ipcMain.handle('accounts:get-state', async () => {
   return await getAccountManager().getState();
@@ -863,6 +953,7 @@ ipcMain.handle('accounts:get-state', async () => {
 
 ipcMain.handle('accounts:import-current', async (_e, opts) => {
   const res = await getAccountManager().importCurrentAccount(opts || {});
+  if (res?.ok) stopAuthRecoveryWatcher();
   if (res?.state) broadcastAccountsStateToMobile(res.state);
   return res;
 });
@@ -876,6 +967,7 @@ ipcMain.handle('accounts:add-rt', async (_e, opts) => {
 ipcMain.handle('accounts:login-rt', async (_e, opts) => {
   const res = await getAccountManager().loginWithRefreshToken(opts || {});
   if (res && res.ok) {
+    stopAuthRecoveryWatcher();
     refreshCliMetadataAsync(storage.getSettings().customAgyPath).catch(() => {});
   }
   if (res?.state) broadcastAccountsStateToMobile(res.state, res.quota || null);
@@ -890,6 +982,7 @@ ipcMain.handle('accounts:switch', async (_e, payload) => {
     force: Boolean(p.force)
   });
   if (res && res.ok) {
+    stopAuthRecoveryWatcher();
     refreshCliMetadataAsync(storage.getSettings().customAgyPath).catch(() => {});
   }
   if (res?.state) broadcastAccountsStateToMobile(res.state, res.quota || null);
@@ -909,6 +1002,7 @@ ipcMain.handle('accounts:delete', async (_e, accountId) => {
 });
 
 ipcMain.handle('accounts:logout', async (_e, opts) => {
+  stopAuthRecoveryWatcher();
   const res = await getAccountManager().logoutCurrent(opts || {});
   if (res?.state) broadcastAccountsStateToMobile(res.state);
   return res;
@@ -1002,7 +1096,10 @@ ipcMain.handle('accounts:import-file', async () => {
 
 ipcMain.handle('accounts:launch-oauth', async (_e, opts) => {
   const p = opts && typeof opts === 'object' ? opts : {};
-  const logoutRes = await getAccountManager().logoutCurrent({
+  const am = getAccountManager();
+  const prevCred = await am.readActiveCredential();
+  const baselineCredKey = am._credKey(prevCred);
+  const logoutRes = await am.logoutCurrent({
     force: Boolean(p.force),
     autoBackup: true,
     autoBackupNew: true
@@ -1010,10 +1107,102 @@ ipcMain.handle('accounts:launch-oauth', async (_e, opts) => {
   if (!logoutRes.ok) return logoutRes;
   if (logoutRes.state) broadcastAccountsStateToMobile(logoutRes.state);
   openTerminalForAgyLogin(storage.getSettings().customAgyPath);
+  startAuthRecoveryWatcher({ mode: 'oauth', baselineCredKey });
   return {
     ok: true,
     autoBackedUp: Boolean(logoutRes.autoBackedUp),
     state: logoutRes.state
+  };
+});
+
+// Dedicated "Web Re-login / Verify" flow:
+// - For Google VALIDATION_REQUIRED: opens the exact verification URL directly in browser and auto-watches server recovery.
+// - For OAuth expiration / logged-out: launches official browser login and auto-watches Keyring recovery.
+ipcMain.handle('accounts:reauth-web', async (_e, opts) => {
+  const p = opts && typeof opts === 'object' ? opts : {};
+  const am = getAccountManager();
+  const forceOauth = Boolean(p.forceOauth);
+  const failure = am.getAuthFailure();
+
+  if (!forceOauth) {
+    let targetUrl = String(p.validationUrl || failure?.validationUrl || '').trim();
+    const isLikelyValidation =
+      Boolean(targetUrl) ||
+      p.reason === 'validation_required' ||
+      failure?.reason === 'validation_required';
+    const urlTooOld = Boolean(failure?.at && Date.now() - failure.at > 120_000);
+
+    // Refresh a fresh validation URL (and detect if the user already verified in browser!)
+    if (!targetUrl || urlTooOld || isLikelyValidation) {
+      const probe = await am.probeActiveAuthRecovery({ forceKeyring: true, syncVault: true }).catch(() => null);
+      if (probe && probe.ok) {
+        notifyAuthRecovered({ state: probe.state, quota: probe.quota, mode: 'validation' });
+        return {
+          ok: true,
+          mode: 'validation',
+          alreadyRecovered: true,
+          state: probe.state,
+          quota: probe.quota
+        };
+      }
+      if (probe?.validationUrl) {
+        targetUrl = probe.validationUrl;
+      }
+    }
+
+    if (targetUrl && /^https:\/\/accounts\.google\.com\//i.test(targetUrl)) {
+      await shell.openExternal(targetUrl);
+      startAuthRecoveryWatcher({ mode: 'validation' });
+      const state = await am.getState({ syncActive: false }).catch(() => null);
+      return {
+        ok: true,
+        mode: 'validation',
+        openedUrl: targetUrl,
+        state
+      };
+    }
+  }
+
+  // OAuth re-login path: backup & clear expired credential, open browser OAuth login, and auto-watch Keyring update
+  const prevCred = await am.readActiveCredential();
+  const baselineCredKey = am._credKey(prevCred);
+  const logoutRes = await am.logoutCurrent({
+    force: Boolean(p.force),
+    autoBackup: true,
+    autoBackupNew: true
+  });
+  if (!logoutRes.ok) return logoutRes;
+  if (logoutRes.state) broadcastAccountsStateToMobile(logoutRes.state);
+  openTerminalForAgyLogin(storage.getSettings().customAgyPath);
+  startAuthRecoveryWatcher({ mode: 'oauth', baselineCredKey });
+  return {
+    ok: true,
+    mode: 'oauth',
+    autoBackedUp: Boolean(logoutRes.autoBackedUp),
+    state: logoutRes.state
+  };
+});
+
+ipcMain.handle('accounts:verify-auth', async () => {
+  const am = getAccountManager();
+  const probe = await am.probeActiveAuthRecovery({ forceKeyring: true, syncVault: true });
+  if (probe.ok) {
+    notifyAuthRecovered({ state: probe.state, quota: probe.quota, mode: 'validation' });
+    return {
+      ok: true,
+      recovered: true,
+      state: probe.state,
+      quota: probe.quota
+    };
+  }
+  if (probe.state) broadcastAccountsStateToMobile(probe.state);
+  return {
+    ok: false,
+    authRequired: Boolean(probe.authRequired),
+    reason: probe.reason || '',
+    validationUrl: probe.validationUrl || '',
+    error: probe.error || '身份验证尚未通过，请在网页完成验证后再试',
+    state: probe.state || null
   };
 });
 
@@ -1567,13 +1756,17 @@ ipcMain.handle('chat:send', async (_e, payload) => {
       error: '正在切换账号或刷新全部账号额度，请等待凭证恢复后再发送'
     };
   }
-  const authCheck = await getAccountManager().ensureActiveAuthReady().catch(() => ({ ok: true }));
+  const authCheck = await getAccountManager().ensureActiveAuthReady({ probeValidation: true }).catch(() => ({ ok: true }));
+  if (authCheck && authCheck.ok && authCheck.recovered) {
+    notifyAuthRecovered({ state: authCheck.state, quota: authCheck.quota, mode: 'validation' });
+  }
   if (authCheck && !authCheck.ok && authCheck.authRequired) {
     if (authCheck.state) broadcastAccountsStateToMobile(authCheck.state);
     return {
       ok: false,
       authRequired: true,
       reason: authCheck.reason || 'expired',
+      validationUrl: authCheck.validationUrl || '',
       accountId: authCheck.accountId || '',
       email: authCheck.email || '',
       label: authCheck.label || '',
@@ -1654,7 +1847,14 @@ ipcMain.handle('chat:send', async (_e, payload) => {
         mobileBridge?.mirrorDesktopEvent(runId, 'stderr', { text });
       },
       onAuthPrompt: (info) => {
-        const st = getAccountManager().markAuthRequired(info?.excerpt || '账号登录已失效，请重新登录或切换账号');
+        const st = getAccountManager().markAuthRequired(
+          info?.excerpt || '账号登录已失效，请重新登录或切换账号',
+          null,
+          {
+            validationUrl: info?.validationUrl || '',
+            isValidationRequired: Boolean(info?.isValidationRequired)
+          }
+        );
         broadcastAccountsStateToMobile(st);
         mainWindow?.webContents.send('chat:event', { runId, type: 'auth-prompt', info, state: st });
       },
@@ -1992,7 +2192,14 @@ sideChatManager = new SideChatManager({
   getConversationFull: getMainConversationForSideChat,
   onEvent: (evt) => {
     if (evt?.type === 'sidechat:auth-prompt') {
-      const st = getAccountManager().markAuthRequired(evt?.info?.excerpt || '账号登录已失效，请重新登录或切换账号');
+      const st = getAccountManager().markAuthRequired(
+        evt?.info?.excerpt || '账号登录已失效，请重新登录或切换账号',
+        null,
+        {
+          validationUrl: evt?.info?.validationUrl || '',
+          isValidationRequired: Boolean(evt?.info?.isValidationRequired)
+        }
+      );
       broadcastAccountsStateToMobile(st);
       evt = { ...evt, state: st };
     } else if (evt?.type === 'sidechat:done') {
@@ -2025,13 +2232,17 @@ ipcMain.handle('sidechat:send', async (_e, payload) => {
       error: '正在切换账号或刷新全部账号额度，请稍候再发送'
     };
   }
-  const authCheck = await getAccountManager().ensureActiveAuthReady().catch(() => ({ ok: true }));
+  const authCheck = await getAccountManager().ensureActiveAuthReady({ probeValidation: true }).catch(() => ({ ok: true }));
+  if (authCheck && authCheck.ok && authCheck.recovered) {
+    notifyAuthRecovered({ state: authCheck.state, quota: authCheck.quota, mode: 'validation' });
+  }
   if (authCheck && !authCheck.ok && authCheck.authRequired) {
     if (authCheck.state) broadcastAccountsStateToMobile(authCheck.state);
     return {
       ok: false,
       authRequired: true,
       reason: authCheck.reason || 'expired',
+      validationUrl: authCheck.validationUrl || '',
       accountId: authCheck.accountId || '',
       email: authCheck.email || '',
       label: authCheck.label || '',
@@ -2103,6 +2314,7 @@ app.on('before-quit', (e) => {
     return;
   }
   isQuitting = true;
+  stopAuthRecoveryWatcher();
   if (tray) {
     try { tray.destroy(); } catch {}
     tray = null;
@@ -2114,6 +2326,7 @@ app.on('before-quit', (e) => {
 
 app.on('window-all-closed', () => {
   if (!isQuitting && tray && !allowMultiInstance) return;
+  stopAuthRecoveryWatcher();
   runner.stopAll();
   mobileBridge?.stop().catch(() => {});
   storage.flushPendingWritesSync?.();

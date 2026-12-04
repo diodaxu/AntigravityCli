@@ -81,13 +81,47 @@
     }
   });
 
+  let confirmReturnRaw = false;
+
   AG.showConfirm = function showConfirm({ title = '确认操作', message = '', okText = '确认', cancelText = '取消', danger = true }) {
     return new Promise((resolve) => {
       confirmResolver = resolve;
+      confirmReturnRaw = false;
       AG.els.confirmTitle.textContent = title;
       AG.els.confirmMessage.textContent = message;
       AG.els.btnConfirmOk.textContent = okText;
       if (AG.els.btnConfirmCancel) AG.els.btnConfirmCancel.textContent = cancelText;
+      if (AG.els.btnConfirmAlt) AG.els.btnConfirmAlt.style.display = 'none';
+      AG.els.btnConfirmOk.className = danger ? 'btn-danger' : 'btn-primary';
+      AG.els.confirmModal.style.display = 'flex';
+      AG.onModalOpened(AG.els.confirmModal);
+      AG.els.btnConfirmOk.focus();
+    });
+  };
+
+  AG.showChoiceDialog = function showChoiceDialog({
+    title = '请选择操作',
+    message = '',
+    primaryText = '确认',
+    secondaryText = '',
+    cancelText = '取消',
+    danger = false
+  }) {
+    return new Promise((resolve) => {
+      confirmResolver = resolve;
+      confirmReturnRaw = true;
+      AG.els.confirmTitle.textContent = title;
+      AG.els.confirmMessage.textContent = message;
+      AG.els.btnConfirmOk.textContent = primaryText;
+      if (AG.els.btnConfirmCancel) AG.els.btnConfirmCancel.textContent = cancelText;
+      if (AG.els.btnConfirmAlt) {
+        if (secondaryText) {
+          AG.els.btnConfirmAlt.textContent = secondaryText;
+          AG.els.btnConfirmAlt.style.display = 'inline-flex';
+        } else {
+          AG.els.btnConfirmAlt.style.display = 'none';
+        }
+      }
       AG.els.btnConfirmOk.className = danger ? 'btn-danger' : 'btn-primary';
       AG.els.confirmModal.style.display = 'flex';
       AG.onModalOpened(AG.els.confirmModal);
@@ -97,11 +131,18 @@
 
   AG.closeConfirm = function closeConfirm(result) {
     AG.els.confirmModal.style.display = 'none';
+    if (AG.els.btnConfirmAlt) AG.els.btnConfirmAlt.style.display = 'none';
     AG.onModalClosed(AG.els.confirmModal);
     if (confirmResolver) {
       const r = confirmResolver;
+      const raw = confirmReturnRaw;
       confirmResolver = null;
-      r(Boolean(result));
+      confirmReturnRaw = false;
+      if (raw) {
+        r(result === true ? 'primary' : result === 'secondary' ? 'secondary' : 'cancel');
+      } else {
+        r(Boolean(result));
+      }
     }
   };
 

@@ -705,24 +705,33 @@
     </div>
   </div>
 
-  <!-- Image Lightbox Modal -->
+  <!-- Image & Video Lightbox Modal -->
   <div class="modal-backdrop lightbox-backdrop" id="lightbox-modal" role="dialog" aria-modal="true" aria-labelledby="lightbox-caption" style="display:none">
     <div class="lightbox-card">
       <div class="lightbox-toolbar">
-        <span id="lightbox-caption">图片预览</span>
+        <span id="lightbox-caption">媒体预览</span>
         <div class="lightbox-actions">
-          <button class="btn-secondary compact-btn" data-lb-zoom="out" title="缩小">−</button>
-          <span class="lightbox-zoom-pct" id="lightbox-zoom-pct">100%</span>
-          <button class="btn-secondary compact-btn" data-lb-zoom="in" title="放大">+</button>
-          <button class="btn-secondary compact-btn" data-lb-zoom="reset" title="重置缩放">重置</button>
+          <span class="lightbox-zoom-controls" id="lightbox-zoom-controls">
+            <button class="btn-secondary compact-btn" data-lb-zoom="out" title="缩小">−</button>
+            <span class="lightbox-zoom-pct" id="lightbox-zoom-pct">100%</span>
+            <button class="btn-secondary compact-btn" data-lb-zoom="in" title="放大">+</button>
+            <button class="btn-secondary compact-btn" data-lb-zoom="reset" title="重置缩放">重置</button>
+          </span>
+          <button class="btn-secondary compact-btn" id="btn-lightbox-open" style="display:none" title="使用系统默认应用打开">系统打开</button>
           <button class="btn-secondary compact-btn" id="btn-lightbox-reveal">定位文件</button>
-          <button class="icon-btn" id="btn-close-lightbox" title="关闭 (Esc)" aria-label="关闭图片预览">
+          <button class="icon-btn" id="btn-close-lightbox" title="关闭 (Esc)" aria-label="关闭媒体预览">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </div>
       </div>
       <div class="lightbox-stage">
         <img id="lightbox-img" src="" alt="Preview" />
+        <video id="lightbox-video" controls playsinline preload="metadata" style="display:none"></video>
+        <div class="lightbox-video-fallback" id="lightbox-video-fallback" style="display:none">
+          <div class="lightbox-video-fallback-title">当前浏览器内核暂不支持直接解码此视频编码格式</div>
+          <div class="lightbox-video-fallback-sub">模型仍可直接通过 read_file 读取该视频文件，或点击下方使用系统播放器打开。</div>
+          <button class="btn-primary compact-btn" id="btn-lightbox-fallback-open" type="button">用系统播放器打开</button>
+        </div>
       </div>
     </div>
   </div>
@@ -741,6 +750,7 @@
       </div>
       <div class="modal-footer">
         <button class="btn-secondary" id="btn-confirm-cancel">取消</button>
+        <button class="btn-secondary" id="btn-confirm-alt" style="display:none"></button>
         <button class="btn-danger" id="btn-confirm-ok">确认</button>
       </div>
     </div>

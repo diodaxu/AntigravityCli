@@ -295,10 +295,17 @@
     }
 
     if (AG.els.accountLiveDot && AG.els.btnAccounts) {
-      if (cur?.loggedIn) {
+      if (cur?.loggedIn && !cur.authIssue) {
         AG.els.accountLiveDot.style.display = 'block';
         AG.els.accountLiveDot.classList.remove('warn');
         AG.els.btnAccounts.title = `当前账号：${getDisplayTitle(cur)}${cur.email && cur.label ? ` (${cur.email})` : ''} · 点击切换或 RT 登录`;
+      } else if (cur?.loggedIn && cur.authIssue) {
+        AG.els.accountLiveDot.style.display = 'block';
+        AG.els.accountLiveDot.classList.add('warn');
+        AG.els.btnAccounts.title =
+          cur.authIssue.reason === 'validation_required'
+            ? `当前账号需完成网页安全验证：${getDisplayTitle(cur)}`
+            : `当前账号登录已失效：${getDisplayTitle(cur)}`;
       } else if (st) {
         AG.els.accountLiveDot.style.display = 'block';
         AG.els.accountLiveDot.classList.add('warn');
@@ -323,10 +330,15 @@
       const seed = cur.email || cur.label || cur.rtPreview || 'user';
       AG.els.accountAvatar.textContent = getAvatarInitial(cur);
       AG.els.accountAvatar.style.background = getAvatarStyle(seed);
-      AG.els.accountAvatar.classList.remove('logged-out');
+      AG.els.accountAvatar.classList.toggle('logged-out', Boolean(cur.authIssue));
       AG.els.accountCardName.textContent = busy ? '正在切换账号…' : getDisplayTitle(cur);
       if (busy) {
         AG.els.accountCardSub.textContent = '验证凭证与刷新额度中';
+      } else if (cur.authIssue) {
+        AG.els.accountCardSub.textContent =
+          cur.authIssue.reason === 'validation_required'
+            ? '需网页安全验证 · 点击验证或切号'
+            : '登录已失效 · 点击网页重登或切号';
       } else if (cur.label && cur.email) {
         AG.els.accountCardSub.textContent = cur.email;
       } else if (!cur.savedInVault) {
@@ -353,6 +365,21 @@
     const cur = st?.current;
     const accounts = Array.isArray(st?.accounts) ? st.accounts : [];
     const busy = Boolean(AG.state.accountsBusy);
+
+    let authWarnHtml = '';
+    if (cur?.authIssue) {
+      const isVal = cur.authIssue.reason === 'validation_required';
+      authWarnHtml = `<div class="acc-pop-auth-warn">
+        <div class="acc-pop-auth-warn-txt">
+          <strong>${isVal ? '需完成 Google 网页安全验证' : '当前账号登录已失效'}</strong>
+          <span>${isVal ? '完成验证后将自动刷新恢复' : '可网页重登或直接切换下方账号'}</span>
+        </div>
+        <div class="acc-pop-auth-warn-btns">
+          <button type="button" class="insp-mini-btn primary" data-acc-pop-reauth="1" ${busy ? 'disabled' : ''}>${isVal ? '🌐 网页验证' : '🌐 网页重登'}</button>
+          <button type="button" class="insp-mini-btn" data-acc-pop-verify="1" ${busy ? 'disabled' : ''} title="立刻联网检查是否已验证通过">↻ 已验证</button>
+        </div>
+      </div>`;
+    }
 
     let unsavedHtml = '';
     if (cur?.loggedIn && !cur.savedInVault) {
@@ -410,6 +437,7 @@
           <button type="button" class="popover-link-btn" data-acc-pop-manage="list">管理全部</button>
         </div>
       </div>
+      ${authWarnHtml}
       ${unsavedHtml}
       <div class="acc-pop-list">${listHtml}</div>
       <div class="acc-pop-foot">
@@ -499,11 +527,19 @@
         AG.els.accCurrentBanner.innerHTML = `<div class="acc-cur-left"><div class="acc-cur-meta">正在读取系统凭证管理器…</div></div>`;
       } else if (cur?.loggedIn) {
         const seed = cur.email || cur.label || cur.rtPreview || 'cur';
-        const tokenBadge = cur.tokenFresh
-          ? `<span class="acc-pill ok">Access Token 有效${cur.tokenRemainingMin > 0 ? ` · 约 ${cur.tokenRemainingMin} 分` : ''}</span>`
-          : `<span class="acc-pill warn">Access Token 待自动刷新</span>`;
+        const issue = cur.authIssue || null;
+        const isValIssue = issue?.reason === 'validation_required';
+        const tokenBadge = issue
+          ? `<span class="acc-pill warn">${isValIssue ? '需网页安全验证' : '登录已失效'}</span>`
+          : cur.tokenFresh
+            ? `<span class="acc-pill ok">Access Token 有效${cur.tokenRemainingMin > 0 ? ` · 约 ${cur.tokenRemainingMin} 分` : ''}</span>`
+            : `<span class="acc-pill warn">Access Token 待自动刷新</span>`;
         const savePrompt = !cur.savedInVault
           ? `<button type="button" class="btn-primary compact-btn" data-acc-banner-action="import" ${busy ? 'disabled' : ''}>一键保存到账号库</button>`
+          : '';
+        const issueActions = issue
+          ? `<button type="button" class="btn-primary compact-btn" data-acc-banner-action="reauth-web" ${busy ? 'disabled' : ''}>${isValIssue ? '🌐 网页验证' : '🌐 网页重登'}</button>
+             <button type="button" class="btn-secondary compact-btn" data-acc-banner-action="verify-auth" ${busy ? 'disabled' : ''} title="立刻检测验证是否已生效并刷新状态">↻ 我已验证</button>`
           : '';
         AG.els.accCurrentBanner.innerHTML = `
           <div class="acc-cur-left">
@@ -523,6 +559,7 @@
             </div>
           </div>
           <div class="acc-cur-actions">
+            ${issueActions}
             ${savePrompt}
             <button type="button" class="btn-secondary compact-btn" data-acc-banner-action="refresh" ${busy ? 'disabled' : ''}>刷新</button>
             <button type="button" class="btn-secondary compact-btn danger-text" data-acc-banner-action="logout" ${busy ? 'disabled' : ''}>退出登录</button>
@@ -702,7 +739,7 @@
   AG.isAuthErrorText = function isAuthErrorText(rawText) {
     const s = String(rawText || '').trim();
     if (!s) return false;
-    return /(?:invalid_grant|expired\s+or\s+revoked|unauthenticated|unauthorized|not\s+logged\s+in|login\s+required|sign\s*in\s+required|re-?authenticate|authentication\s+(?:failed|required|expired)|token\s*(?:has\s*)?(?:expired|revoked|invalid)|HTTP\s*401\b|\bstatus\s*[:=]?\s*401\b|accounts\.google\.com\/o\/oauth2|paste\s+(?:the\s+|this\s+)?(?:authorization\s+)?code|请将此代码粘贴|完成身份认证|当前未登录|登录已失效)/i.test(
+    return /(?:invalid_grant|expired\s+or\s+revoked|unauthenticated|unauthorized|not\s+logged\s+in|login\s+required|sign\s*in\s+required|re-?authenticate|authentication\s+(?:failed|required|expired)|token\s*(?:has\s*)?(?:expired|revoked|invalid)|HTTP\s*401\b|\bstatus\s*[:=]?\s*401\b|validation_required|validation_url|verify\s+your\s+account|further\s+action\s+is\s+required|eligibility\s+check\s+failed|not\s+eligible\s+for\s+antigravity|accounts\.google\.com\/(?:o\/oauth2|v3\/signin\/continue)|paste\s+(?:the\s+|this\s+)?(?:authorization\s+)?code|请将此代码粘贴|完成身份认证|当前未登录|登录已失效|安全验证)/i.test(
       s
     );
   };
@@ -714,24 +751,166 @@
     return 'rt';
   };
 
-  AG.promptReconnectConfirm = async function promptReconnectConfirm({ error = '' } = {}) {
+  function applyAuthRecoveredPayload(payload, toastText = '') {
+    if (payload?.state && payload.state.ok) {
+      AG.state.accountsState = payload.state;
+    }
+    if (payload?.quota && payload.quota.ok) {
+      AG.state.quota = payload.quota;
+      AG.state.lastQuotaFetchAt = Date.now();
+    }
+    AG.renderAccountCard();
+    AG.renderQuotaCard?.();
+    if (AG.els.accountsModal?.style.display === 'flex') {
+      AG.renderAccountsModal();
+    }
+    if (AG.state.authConfirmOpen && AG.els.confirmModal?.style.display === 'flex') {
+      AG.closeConfirm?.(false);
+    }
+    if (toastText) {
+      AG.showToast(toastText);
+    }
+  }
+
+  AG.reauthCurrentAccountInBrowser = async function reauthCurrentAccountInBrowser({
+    validationUrl = '',
+    reason = '',
+    forceOauth = false,
+    force = false
+  } = {}) {
+    if (AG.state.accountsBusy) return false;
+    if (typeof AG.api?.reauthInBrowser !== 'function') {
+      await AG.openAccountsModal('batch');
+      return false;
+    }
+    AG.closeAccountPopover();
+    AG.state.accountsBusy = true;
+    AG.renderAccountCard();
+    if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
+
+    try {
+      const curIssue = AG.state.accountsState?.current?.authIssue || null;
+      const res = await AG.api.reauthInBrowser({
+        validationUrl: validationUrl || curIssue?.validationUrl || '',
+        reason: reason || curIssue?.reason || '',
+        forceOauth: Boolean(forceOauth),
+        force: Boolean(force)
+      });
+
+      if (res?.needConfirmRunning) {
+        AG.state.accountsBusy = false;
+        AG.renderAccountCard();
+        if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
+        const ok = await AG.showConfirm({
+          title: '确认启动网页重新登录',
+          message: res.error || '当前有正在运行的对话，重新登录会切换本地凭证，是否继续？',
+          okText: '继续重登',
+          danger: true
+        });
+        if (ok) {
+          return await AG.reauthCurrentAccountInBrowser({ validationUrl, reason, forceOauth, force: true });
+        }
+        return false;
+      }
+
+      if (!res?.ok) {
+        AG.showToast(res?.error || '启动网页验证/重登失败', 'error');
+        return false;
+      }
+
+      if (res.alreadyRecovered) {
+        applyAuthRecoveredPayload(res, '✅ 身份验证已通过，账号状态已刷新恢复');
+        return true;
+      }
+
+      if (res.state) AG.state.accountsState = res.state;
+      if (res.mode === 'validation') {
+        AG.showToast('已在浏览器打开 Google 安全验证页，验证完成后切回本窗口将自动刷新恢复');
+      } else {
+        AG.showToast(
+          res.autoBackedUp
+            ? '已备份原账号并打开网页重登流程，登录完成后将自动同步并刷新状态'
+            : '已打开网页重登流程，登录完成后将自动同步并刷新状态'
+        );
+      }
+      return true;
+    } catch (err) {
+      AG.showToast(`启动网页重登异常：${err?.message || err}`, 'error');
+      return false;
+    } finally {
+      AG.state.accountsBusy = false;
+      AG.renderAccountCard();
+      if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
+    }
+  };
+
+  AG.verifyActiveAccountAuth = async function verifyActiveAccountAuth() {
+    if (AG.state.accountsBusy || typeof AG.api?.verifyActiveAuth !== 'function') return false;
+    AG.state.accountsBusy = true;
+    AG.renderAccountCard();
+    if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
+    try {
+      const res = await AG.api.verifyActiveAuth();
+      if (res?.ok) {
+        applyAuthRecoveredPayload(res, '✅ 身份验证已通过，账号状态与额度已刷新');
+        return true;
+      }
+      if (res?.state) AG.state.accountsState = res.state;
+      AG.showToast(res?.error || '服务端尚未确认验证通过，请在网页完成验证后再试', 'error');
+      return false;
+    } catch (err) {
+      AG.showToast(`刷新验证状态失败：${err?.message || err}`, 'error');
+      return false;
+    } finally {
+      AG.state.accountsBusy = false;
+      AG.renderAccountCard();
+      if (AG.els.accountsModal?.style.display === 'flex') AG.renderAccountsModal();
+    }
+  };
+
+  AG.promptReconnectConfirm = async function promptReconnectConfirm({
+    error = '',
+    reason = '',
+    validationUrl = ''
+  } = {}) {
     if (AG.state.authConfirmOpen) return false;
     if (AG.els.accountsModal?.style.display === 'flex') return false;
 
+    const curIssue = AG.state.accountsState?.current?.authIssue || null;
+    const effectiveUrl = validationUrl || curIssue?.validationUrl || '';
+    const effectiveReason = reason || curIssue?.reason || '';
+    const reasonLine = String(error || curIssue?.error || '当前 Antigravity 账号登录状态已失效或掉线').trim();
+    const isValidation = Boolean(
+      effectiveReason === 'validation_required' ||
+      effectiveUrl ||
+      /validation_required|validation_url|verify\s+your\s+account|安全验证|eligibility\s+check\s+failed|accounts\.google\.com\/v3\/signin\/continue/i.test(reasonLine)
+    );
+
     AG.state.authConfirmOpen = true;
     try {
-      const reasonLine = String(error || '当前 Antigravity 账号登录状态已失效或掉线').trim();
-      const ok = await AG.showConfirm({
-        title: '账号已掉线，是否重新登录？',
-        message: `检测到账号登录状态失效：\n${reasonLine}\n\n（已阻止自动弹出浏览器网页以防触发风控；点击「去重登 / 切号」后可切换其他账号、粘贴 RT 或手动发起浏览器登录。）`,
-        okText: '去重登 / 切号',
-        cancelText: '暂不登录',
+      const choice = await AG.showChoiceDialog({
+        title: isValidation ? '账号需完成网页身份验证' : '账号已掉线，请选择处理方式',
+        message: isValidation
+          ? `检测到当前账号触发了 Google 安全验证：\n${reasonLine}\n\n（已阻止自动弹网页以防触发风控。点「🌐 打开网页验证」将在浏览器打开验证页，验证通过切回本窗口后会自动刷新恢复，无需重登客户端；也可直接点「🔁 切换账号」。）`
+          : `检测到当前账号登录已失效：\n${reasonLine}\n\n（已阻止自动弹网页以防触发风控。点「🌐 网页重登」可直接在浏览器重新登录并自动同步刷新；点「🔁 切换账号」可切到其他备用号。）`,
+        primaryText: isValidation ? '🌐 打开网页验证' : '🌐 网页重登',
+        secondaryText: '🔁 切换账号',
+        cancelText: '暂不处理',
         danger: false
       });
-      if (!ok) return false;
 
-      await AG.openAccountsModal(AG.pickReconnectAccountsTab());
-      return true;
+      if (choice === 'primary') {
+        await AG.reauthCurrentAccountInBrowser({
+          validationUrl: effectiveUrl,
+          reason: isValidation ? 'validation_required' : effectiveReason
+        });
+        return true;
+      }
+      if (choice === 'secondary') {
+        await AG.openAccountsModal(AG.pickReconnectAccountsTab());
+        return true;
+      }
+      return false;
     } finally {
       AG.state.authConfirmOpen = false;
     }
@@ -1145,6 +1324,18 @@
         await AG.refreshAllAccountsQuotas(false);
         return;
       }
+      const reauthPopBtn = e.target.closest('[data-acc-pop-reauth]');
+      if (reauthPopBtn) {
+        e.stopPropagation();
+        await AG.reauthCurrentAccountInBrowser();
+        return;
+      }
+      const verifyPopBtn = e.target.closest('[data-acc-pop-verify]');
+      if (verifyPopBtn) {
+        e.stopPropagation();
+        await AG.verifyActiveAccountAuth();
+        return;
+      }
       const cancelRefreshBtn = e.target.closest('[data-acc-pop-cancel-refresh]');
       if (cancelRefreshBtn) {
         e.stopPropagation();
@@ -1209,9 +1400,16 @@
       if (!btn) return;
       const act = btn.dataset.accBannerAction;
       if (act === 'import') await AG.importCurrentCliAccount();
+      else if (act === 'reauth-web') await AG.reauthCurrentAccountInBrowser();
+      else if (act === 'verify-auth') await AG.verifyActiveAccountAuth();
       else if (act === 'refresh') {
-        await AG.refreshAccountsState(false);
-        AG.showToast('已刷新当前凭证状态');
+        const curIssue = AG.state.accountsState?.current?.authIssue;
+        if (curIssue) {
+          await AG.verifyActiveAccountAuth();
+        } else {
+          await AG.refreshAccountsState(false);
+          AG.showToast('已刷新当前凭证状态');
+        }
       } else if (act === 'logout') await AG.logoutCurrentCliAccount(false);
       else if (act === 'goto-rt') AG.setAccountsModalTab('rt');
     });
@@ -1231,6 +1429,16 @@
     AG.els.btnAccCancelRefresh?.addEventListener('click', () => AG.cancelRefreshAllAccountsQuotas());
     AG.els.btnAccImportCurrent?.addEventListener('click', () => AG.importCurrentCliAccount());
     AG.els.btnAccExport?.addEventListener('click', () => AG.exportAccountsWithRt());
+
+    if (typeof AG.api?.onAccountsAuthRecovered === 'function') {
+      AG.api.onAccountsAuthRecovered((payload) => {
+        const msg =
+          payload?.mode === 'oauth'
+            ? '✅ 网页重新登录成功，凭证与额度已自动刷新'
+            : '✅ 身份验证已通过，账号状态已自动刷新恢复';
+        applyAuthRecoveredPayload(payload, msg);
+      });
+    }
 
     if (typeof AG.api?.onAccountsRefreshProgress === 'function') {
       AG.api.onAccountsRefreshProgress((prog) => {

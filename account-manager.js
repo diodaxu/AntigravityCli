@@ -332,8 +332,39 @@ function isValidationRequiredText(text) {
     lower.includes('validation_required') ||
     lower.includes('validation_url') ||
     lower.includes('verify your account') ||
-    lower.includes('further action is required')
+    lower.includes('further action is required') ||
+    lower.includes('eligibility check failed') ||
+    lower.includes('not eligible for antigravity') ||
+    lower.includes('accounts.google.com/v3/signin/continue')
   );
+}
+
+function extractValidationUrl(rawText) {
+  const raw = String(rawText || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('{') || raw.includes('"validation_url"')) {
+    try {
+      const parsed = JSON.parse(raw);
+      const details = parsed?.error?.details;
+      if (Array.isArray(details)) {
+        for (const d of details) {
+          const vUrl = d?.metadata?.validation_url;
+          if (typeof vUrl === 'string' && /^https:\/\//i.test(vUrl.trim())) {
+            return vUrl.trim();
+          }
+          if (Array.isArray(d?.links)) {
+            for (const lnk of d.links) {
+              if (typeof lnk?.url === 'string' && /^https:\/\/accounts\.google\.com\//i.test(lnk.url.trim())) {
+                return lnk.url.trim();
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+  const m = raw.match(/https:\/\/accounts\.google\.com\/(?:v3\/signin\/continue|signin\/continue)[^\s"'<>\\]+/i);
+  return m ? m[0].replace(/[),.;]+$/, '') : '';
 }
 
 function sha256Hex(str) {
@@ -1389,11 +1420,13 @@ class AccountManager {
           return { ok: false, status: 401, error: text.trim() || '401 Unauthorized' };
         }
         if (status === 403) {
+          const validationUrl = extractValidationUrl(text);
           return {
             ok: false,
             status: 403,
             authFatal: true,
-            isValidationRequired: isValidationRequiredText(text),
+            isValidationRequired: Boolean(validationUrl) || isValidationRequiredText(text),
+            validationUrl,
             error: text.trim() || '403 Forbidden'
           };
         }
@@ -1543,6 +1576,7 @@ class AccountManager {
         status: summaryRes.status || 0,
         authFatal: Boolean(summaryRes.authFatal || summaryRes.status === 401 || summaryRes.status === 403),
         isValidationRequired: Boolean(summaryRes.isValidationRequired),
+        validationUrl: summaryRes.validationUrl || '',
         isNetworkError: Boolean(summaryRes.isNetworkError),
         error: summaryRes.error || '直连获取配额失败'
       };
@@ -1685,6 +1719,16 @@ class AccountManager {
     }
     const expMs = Date.parse(activeCred.expiry || '');
     const remainingMin = expMs && !Number.isNaN(expMs) ? Math.round((expMs - Date.now()) / 60_000) : null;
+    const credKey = this._credKey(activeCred);
+    const activeIssue =
+      this._authFailure && (!this._authFailure.credKey || !credKey || this._authFailure.credKey === credKey)
+        ? {
+            reason: this._authFailure.reason || 'expired',
+            error: this._authFailure.error || '',
+            validationUrl: this._authFailure.validationUrl || '',
+            at: this._authFailure.at || 0
+          }
+        : null;
     return {
       loggedIn: true,
       savedInVault: Boolean(matchedAccount),
@@ -1700,7 +1744,8 @@ class AccountManager {
       hasRt: Boolean(activeCred.refreshToken),
       tokenFresh: isAccessTokenFresh(activeCred.accessToken, activeCred.expiry, 30_000),
       tokenExpiry: activeCred.expiry || '',
-      tokenRemainingMin: remainingMin
+      tokenRemainingMin: remainingMin,
+      authIssue: activeIssue
     };
   }
 
@@ -1723,11 +1768,28 @@ class AccountManager {
     return '';
   }
 
-  markAuthRequired(rawErr, cred = null) {
+  markAuthRequired(rawErr, cred = null, opts = {}) {
     const targetCred = cred || this._lastActiveCred;
     const credKey = this._credKey(targetCred);
+    const extractedUrl = String(opts?.validationUrl || '').trim() || extractValidationUrl(rawErr);
+    const isValidation =
+      opts?.reason === 'validation_required' ||
+      Boolean(opts?.isValidationRequired) ||
+      Boolean(extractedUrl) ||
+      isValidationRequiredText(rawErr);
+    const prevSame =
+      this._authFailure && (!this._authFailure.credKey || !credKey || this._authFailure.credKey === credKey)
+        ? this._authFailure
+        : null;
+    const validationUrl = extractedUrl || (isValidation && prevSame ? prevSame.validationUrl || '' : '');
     const errMsg = formatAuthError(rawErr || '当前账号登录已失效或已掉线，请重新登录或切换账号');
-    this._authFailure = { error: errMsg, at: Date.now(), credKey };
+    this._authFailure = {
+      error: errMsg,
+      at: Date.now(),
+      credKey,
+      reason: isValidation ? 'validation_required' : (opts?.reason || 'expired'),
+      validationUrl
+    };
     const matched = this._findAccountByCred(targetCred);
     if (matched && this._accounts.includes(matched)) {
       matched.status = 'error';
@@ -1738,13 +1800,154 @@ class AccountManager {
     return this._buildStateSnapshot(targetCred);
   }
 
-  markAuthenticated() {
+  markAuthenticated(cred = null) {
+    const targetCred = cred || this._lastActiveCred;
     this._authFailure = null;
+    const matched = this._findAccountByCred(targetCred);
+    if (matched && this._accounts.includes(matched) && matched.status === 'error') {
+      matched.status = 'ok';
+      matched.lastError = '';
+      matched.updatedAt = Date.now();
+      try { this._saveVault(); } catch {}
+    }
   }
 
-  async ensureActiveAuthReady({ allowCache = true } = {}) {
+  getAuthFailure() {
+    return this._authFailure ? { ...this._authFailure } : null;
+  }
+
+  async probeActiveAuthRecovery({ forceKeyring = true, syncVault = true } = {}) {
+    const activeCred = forceKeyring || !this._lastActiveCred
+      ? await this.readActiveCredential()
+      : this._lastActiveCred;
+
+    if (!activeCred || (!activeCred.accessToken && !activeCred.refreshToken)) {
+      return {
+        ok: false,
+        authRequired: true,
+        reason: 'not_logged_in',
+        validationUrl: '',
+        error: '当前未登录 Antigravity 账号，请先网页登录或切换账号',
+        state: this._buildStateSnapshot(null)
+      };
+    }
+
+    if (!this.fetchImpl) {
+      return {
+        ok: false,
+        isNetworkError: true,
+        error: '当前环境不支持直连验证',
+        state: this._buildStateSnapshot(activeCred)
+      };
+    }
+
+    const matched = this._findAccountByCred(activeCred);
+    const target = matched
+      ? {
+          ...matched,
+          refreshToken: activeCred.refreshToken || matched.refreshToken || '',
+          accessToken:
+            activeCred.accessToken && activeCred.accessToken !== EXPIRED_SENTINEL_ACCESS
+              ? activeCred.accessToken
+              : matched.accessToken || '',
+          tokenExpiry: activeCred.expiry || matched.tokenExpiry || '',
+          expiresIn: activeCred.expiresIn || matched.expiresIn || 0,
+          authMethod: activeCred.authMethod || matched.authMethod || 'consumer',
+          email: normalizeEmail(activeCred.email || matched.email || '')
+        }
+      : {
+          refreshToken: activeCred.refreshToken || '',
+          accessToken:
+            activeCred.accessToken && activeCred.accessToken !== EXPIRED_SENTINEL_ACCESS ? activeCred.accessToken : '',
+          tokenExpiry: activeCred.expiry || '',
+          expiresIn: activeCred.expiresIn || 0,
+          authMethod: activeCred.authMethod || 'consumer',
+          oauthClientKey: '',
+          email: normalizeEmail(activeCred.email || ''),
+          name: '',
+          picture: '',
+          defaultProjectId: '',
+          subscriptionTier: '',
+          rawTier: '',
+          quota: null
+        };
+
+    const directRes = await this._fetchAccountQuotaDirect(target);
+    if (directRes.ok) {
+      const hadFailure = Boolean(this._authFailure) || Boolean(matched && matched.status === 'error');
+      this._authFailure = null;
+      if (syncVault && activeCred.refreshToken) {
+        const cache = this._readCliCacheFiles();
+        this._upsertAccountInternal({
+          refreshToken: activeCred.refreshToken,
+          accessToken: target.accessToken || activeCred.accessToken || '',
+          expiry: target.tokenExpiry || activeCred.expiry || '',
+          expiresIn: target.expiresIn || activeCred.expiresIn || 0,
+          email: target.email || activeCred.email || '',
+          label: matched?.label || '',
+          name: target.name || matched?.name || '',
+          picture: target.picture || matched?.picture || '',
+          authMethod: target.authMethod || activeCred.authMethod || 'consumer',
+          oauthClientKey: target.oauthClientKey || matched?.oauthClientKey || '',
+          subscriptionTier: target.subscriptionTier || directRes.quota?.subscriptionTier || matched?.subscriptionTier || '',
+          rawTier: target.rawTier || directRes.quota?.rawTier || matched?.rawTier || '',
+          defaultProjectId: target.defaultProjectId || cache.defaultProjectId || matched?.defaultProjectId || '',
+          onboardingJson: cache.onboardingJson || matched?.onboardingJson || '',
+          quota: directRes.quota,
+          status: 'ok',
+          lastError: '',
+          lastUsedAt: Date.now()
+        });
+        try { this._saveVault(); } catch {}
+      } else if (matched && this._accounts.includes(matched)) {
+        matched.quota = directRes.quota;
+        matched.status = 'ok';
+        matched.lastError = '';
+        matched.updatedAt = Date.now();
+        try { this._saveVault(); } catch {}
+      }
+      const state = this._buildStateSnapshot(activeCred);
+      return {
+        ok: true,
+        recovered: hadFailure,
+        quota: directRes.quota,
+        state
+      };
+    }
+
+    if (directRes.authFatal) {
+      const reason = directRes.isValidationRequired ? 'validation_required' : 'expired';
+      const state = this.markAuthRequired(directRes.error, activeCred, {
+        validationUrl: directRes.validationUrl || '',
+        isValidationRequired: directRes.isValidationRequired,
+        reason
+      });
+      return {
+        ok: false,
+        authRequired: true,
+        reason,
+        validationUrl: this._authFailure?.validationUrl || directRes.validationUrl || '',
+        accountId: matched?.id || '',
+        email: matched?.email || activeCred.email || '',
+        label: matched?.label || '',
+        authMethod: activeCred.authMethod || matched?.authMethod || 'consumer',
+        error: this._authFailure?.error || formatAuthError(directRes.error),
+        state
+      };
+    }
+
+    return {
+      ok: false,
+      isNetworkError: Boolean(directRes.isNetworkError),
+      error: directRes.error || '暂时无法连接服务端验证账号状态',
+      state: this._buildStateSnapshot(activeCred)
+    };
+  }
+
+  async ensureActiveAuthReady({ allowCache = true, probeValidation = false } = {}) {
     let activeCred = null;
-    if (allowCache && this._lastActiveCred && Date.now() - this._lastActiveCredAt < 15_000) {
+    // Never serve stale cached credential while a previous auth failure is active so external re-login is detected immediately.
+    if (allowCache && !this._authFailure && this._lastActiveCred && Date.now() - this._lastActiveCredAt < 15_000) {
       activeCred = this._lastActiveCred;
     } else {
       activeCred = await this.readActiveCredential();
@@ -1755,23 +1958,36 @@ class AccountManager {
         ok: false,
         authRequired: true,
         reason: 'not_logged_in',
-        error: '当前未登录 Antigravity 账号，请先登录或切换账号',
+        validationUrl: '',
+        error: '当前未登录 Antigravity 账号，请先网页登录或切换账号',
         state: this._buildStateSnapshot(null)
       };
     }
 
     const credKey = this._credKey(activeCred);
     const matched = this._findAccountByCred(activeCred);
+    const activeRtHash = activeCred.refreshToken ? sha256Hex(activeCred.refreshToken) : '';
 
     if (this._authFailure) {
       if (this._authFailure.credKey && credKey && this._authFailure.credKey !== credKey) {
-        // User signed into a different credential externally; clear stale failure.
-        this._authFailure = null;
+        // User signed into a different credential externally; clear stale failure immediately.
+        this.markAuthenticated(activeCred);
+      } else if (this._authFailure.reason === 'validation_required' && probeValidation && Date.now() - (this._authFailure.at || 0) >= 3000) {
+        // After Google web security verification, keyring RT stays identical while server unblocks the account.
+        // Run a single lightweight direct check (never spawns agy) to detect completion immediately.
+        const probeRes = await this.probeActiveAuthRecovery({ forceKeyring: false, syncVault: true });
+        if (probeRes.ok) {
+          return { ok: true, recovered: true, quota: probeRes.quota, state: probeRes.state, activeCred };
+        }
+        if (probeRes.authRequired) {
+          return probeRes;
+        }
       } else {
         return {
           ok: false,
           authRequired: true,
-          reason: 'expired',
+          reason: this._authFailure.reason || 'expired',
+          validationUrl: this._authFailure.validationUrl || '',
           accountId: matched?.id || '',
           email: matched?.email || activeCred.email || '',
           label: matched?.label || '',
@@ -1782,18 +1998,48 @@ class AccountManager {
       }
     }
 
-    if (matched && matched.status === 'error' && /invalid_grant|expired or revoked|revoked/i.test(String(matched.lastError || ''))) {
-      return {
-        ok: false,
-        authRequired: true,
-        reason: 'expired',
-        accountId: matched.id,
-        email: matched.email || activeCred.email || '',
-        label: matched.label || '',
-        authMethod: activeCred.authMethod || matched.authMethod || 'consumer',
-        error: matched.lastError,
-        state: this._buildStateSnapshot(activeCred)
-      };
+    if (matched && matched.status === 'error') {
+      // Only honor persisted error if it belongs to the exact same RT (not an older RT of the same email)
+      const sameRt = !activeRtHash || !matched.rtHash || matched.rtHash === activeRtHash;
+      if (!sameRt) {
+        matched.status = 'ok';
+        matched.lastError = '';
+        matched.updatedAt = Date.now();
+        try { this._saveVault(); } catch {}
+      } else if (isValidationRequiredText(matched.lastError)) {
+        if (probeValidation) {
+          const probeRes = await this.probeActiveAuthRecovery({ forceKeyring: false, syncVault: true });
+          if (probeRes.ok) {
+            return { ok: true, recovered: true, quota: probeRes.quota, state: probeRes.state, activeCred };
+          }
+          if (probeRes.authRequired) return probeRes;
+        }
+        return {
+          ok: false,
+          authRequired: true,
+          reason: 'validation_required',
+          validationUrl: this._authFailure?.validationUrl || extractValidationUrl(matched.lastError),
+          accountId: matched.id,
+          email: matched.email || activeCred.email || '',
+          label: matched.label || '',
+          authMethod: activeCred.authMethod || matched.authMethod || 'consumer',
+          error: matched.lastError,
+          state: this._buildStateSnapshot(activeCred)
+        };
+      } else if (/invalid_grant|expired or revoked|revoked/i.test(String(matched.lastError || ''))) {
+        return {
+          ok: false,
+          authRequired: true,
+          reason: 'expired',
+          validationUrl: '',
+          accountId: matched.id,
+          email: matched.email || activeCred.email || '',
+          label: matched.label || '',
+          authMethod: activeCred.authMethod || matched.authMethod || 'consumer',
+          error: matched.lastError,
+          state: this._buildStateSnapshot(activeCred)
+        };
+      }
     }
 
     return { ok: true, activeCred };
@@ -2498,6 +2744,8 @@ class AccountManager {
       return {
         ok: false,
         authRequired: true,
+        reason: this._authFailure.reason || 'expired',
+        validationUrl: this._authFailure.validationUrl || '',
         fetchedAt: Date.now(),
         groups: [],
         credits: null,
@@ -2550,10 +2798,17 @@ class AccountManager {
       }
       if (directRes.authFatal) {
         const errMsg = formatAuthError(directRes.error);
-        this.markAuthRequired(directRes.error, activeCred);
+        const reason = directRes.isValidationRequired ? 'validation_required' : 'expired';
+        this.markAuthRequired(directRes.error, activeCred, {
+          validationUrl: directRes.validationUrl || '',
+          isValidationRequired: directRes.isValidationRequired,
+          reason
+        });
         return {
           ok: false,
           authRequired: true,
+          reason,
+          validationUrl: this._authFailure?.validationUrl || directRes.validationUrl || '',
           fetchedAt: Date.now(),
           source: 'direct-http',
           groups: [],
@@ -2572,11 +2827,15 @@ class AccountManager {
       }
       if (isAuthFailureText(cliQuota?.error || '')) {
         const errMsg = formatAuthError(cliQuota.error);
-        this.markAuthRequired(cliQuota.error, activeCred);
+        const extractedUrl = extractValidationUrl(cliQuota.error);
+        const reason = extractedUrl || isValidationRequiredText(cliQuota.error) ? 'validation_required' : 'expired';
+        this.markAuthRequired(cliQuota.error, activeCred, { validationUrl: extractedUrl, reason });
         return {
           ...(cliQuota || {}),
           ok: false,
           authRequired: true,
+          reason,
+          validationUrl: this._authFailure?.validationUrl || extractedUrl,
           error: errMsg
         };
       }
@@ -3182,6 +3441,7 @@ class AccountManager {
 function isAuthFailureText(rawText) {
   const s = String(rawText || '').trim();
   if (!s) return false;
+  if (isValidationRequiredText(s)) return true;
   return /(?:invalid_grant|expired\s+or\s+revoked|unauthenticated|unauthorized|not\s+logged\s+in|login\s+required|sign\s*in\s+required|re-?authenticate|authentication\s+(?:failed|required|expired)|token\s*(?:has\s*)?(?:expired|revoked|invalid)|HTTP\s*401\b|\bstatus\s*[:=]?\s*401\b|accounts\.google\.com\/o\/oauth2|paste\s+(?:the\s+|this\s+)?(?:authorization\s+)?code|请将此代码粘贴|完成身份认证|当前未登录|登录已失效)/i.test(
     s
   );
@@ -3223,5 +3483,6 @@ module.exports = {
   normalizeQuotaSummaryPayload,
   parseOAuthClientsInput,
   loadConfiguredOAuthClients,
-  isAuthFailureText
+  isAuthFailureText,
+  extractValidationUrl
 };
